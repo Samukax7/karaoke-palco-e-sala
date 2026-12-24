@@ -93,15 +93,106 @@ function freqToNote(freq) {
   const rounded = Math.round(midi);
   return { name: NOTE_NAMES[((rounded % 12) + 12) % 12], cents: Math.round((midi - rounded) * 100), midi: rounded };
 }
-/* Pontuação 0-100 a partir da clareza harmônica + estabilidade da nota.
-   É estimativa de festa: voz afinada com o acompanhamento soa "limpa" e estável. */
+/* Encaixe voz x arranjo: o microfone ouve os dois juntos. Via FFT, achamos
+   os picos espectrais dominantes FORA dos harmônicos da voz detectada — o que
+   sobra é, em boa parte, o acompanhamento. Comparamos a classe de nota da voz
+   (distância em cents, módulo oitava) com esses picos: voz na mesma nota do
+   arranjo = encaixe alto; voz meio-tom fora = encaixe baixo. É estimativa com
+   teto de influência (ver frameScore): se o espectro não tiver arranjo
+   identificável, devolve null e a pontuação usa só clareza/afinação. */
+function fftMagnitudes(buf) {
+  let n = 1; while (n * 2 <= buf.length) n *= 2;
+  const re = new Float64Array(n), im = new Float64Array(n);
+  let mean = 0; for (let i = 0; i < n; i++) mean += buf[i]; mean /= n;
+  for (let i = 0; i < n; i++) re[i] = (buf[i] - mean) * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / (n - 1))); // Hann
+  for (let i = 1, j = 0; i < n; i++) { // bit-reversal
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
+  }
+  for (let len = 2; len <= n; len *= 2) {
+    const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cwr = 1, cwi = 0;
+      for (let j = 0; j < len / 2; j++) {
+        const ur = re[i + j], ui = im[i + j];
+        const vr = re[i + j + len / 2] * cwr - im[i + j + len / 2] * cwi;
+        const vi = re[i + j + len / 2] * cwi + im[i + j + len / 2] * cwr;
+        re[i + j] = ur + vr; im[i + j] = ui + vi;
+        re[i + j + len / 2] = ur - vr; im[i + j + len / 2] = ui - vi;
+        const nwr = cwr * wr - cwi * wi; cwi = cwr * wi + cwi * wr; cwr = nwr;
+      }
+    }
+  }
+  const mags = new Float64Array(n / 2);
+  for (let i = 0; i < n / 2; i++) mags[i] = Math.hypot(re[i], im[i]);
+  return { mags, size: n };
+}
+function arrangementFit(buf, sampleRate, voiceFreq) {
+  if (!buf || !voiceFreq) return null;
+  const { mags, size } = fftMagnitudes(buf);
+  const binHz = sampleRate / size;
+  const isVoiceHarmonic = f => {
+    for (let h = 1; h <= 6; h++) {
+      const cents = Math.abs(1200 * Math.log2(f / (voiceFreq * h)));
+      if (cents < 45) return true;
+    }
+    return false;
+  };
+  const peaks = [];
+  let maxMag = 0;
+  for (let i = 2; i < mags.length - 2; i++) {
+    const f = i * binHz;
+    if (f < 55 || f > 4000) continue;
+    if (mags[i] > maxMag) maxMag = mags[i];
+    if (mags[i] >= mags[i - 1] && mags[i] >= mags[i + 1] && mags[i] > 0) peaks.push({ freq: f, mag: mags[i] });
+  }
+  if (!maxMag) return null;
+  const backing = peaks.filter(pk => pk.mag >= 0.18 * maxMag && !isVoiceHarmonic(pk.freq))
+    .sort((a, b) => b.mag - a.mag).slice(0, 24);
+  const backingEnergy = backing.reduce((a, pk) => a + pk.mag, 0);
+  if (!backing.length || backingEnergy < 0.12 * maxMag) return null; // sem arranjo identificável
+  // Croma do arranjo: energia por classe de nota (12 classes, oitava não
+  // importa). O encaixe é quanto da classe da voz existe no arranjo, com
+  // interpolação gaussiana — voz no acorde encaixa, meio-tom fora não, e
+  // desafino de dezenas de cents cai no meio do caminho.
+  const chroma = new Float64Array(12);
+  for (const pk of backing) {
+    const midi = 69 + 12 * Math.log2(pk.freq / 440);
+    const cls = ((Math.round(midi) % 12) + 12) % 12;
+    const offCents = Math.abs(midi - Math.round(midi)) * 100;
+    chroma[cls] += pk.mag * Math.exp(-((offCents / 45) ** 2));
+  }
+  // Normaliza pela média das 3 classes mais fortes (o acorde típico), não
+  // só pela maior: senão a fundamental, cujos harmônicos foram excluídos
+  // junto com os da voz, pareceria "menos encaixada" que a terça.
+  const top = [...chroma].sort((a, b) => b - a).slice(0, 3);
+  const maxChroma = top.reduce((a, b) => a + b, 0) / top.length;
+  if (!maxChroma) return null;
+  const voiceClass = ((69 + 12 * Math.log2(voiceFreq / 440)) % 12 + 12) % 12;
+  let fit = 0;
+  for (let k = 0; k < 12; k++) {
+    let d = Math.abs(voiceClass - k); if (d > 6) d = 12 - d;
+    fit += (chroma[k] / maxChroma) * Math.exp(-((d / 0.45) ** 2));
+  }
+  return Math.max(0, Math.min(1, fit));
+}
+/* Pontuação instantânea 0-100: clareza harmônica + afinação na nota +
+   estabilidade + (quando identificável) encaixe com o arranjo. O encaixe
+   entra com peso limitado (30%) — ajuda a separar afinado de desafinado sem
+   mandar sozinho na nota. */
 function frameScore(detection, prevMidi) {
   if (!detection) return null;
   const { cents, midi } = freqToNote(detection.freq);
-  const tune = Math.max(0, 1 - Math.abs(cents) / 50);           // perto da nota = bom
+  const tune = Math.max(0, 1 - Math.abs(cents) / 50);
   const stable = prevMidi == null ? 0.7 : (Math.abs(midi - prevMidi) <= 1 ? 1 : 0.45);
-  const score = Math.round(100 * (0.45 * detection.clarity + 0.35 * tune + 0.20 * stable));
-  return { score: Math.max(0, Math.min(100, score)), note: freqToNote(detection.freq).name, cents, midi };
+  const fit = typeof detection.fit === 'number' ? detection.fit : null;
+  const raw = fit == null
+    ? 0.45 * detection.clarity + 0.35 * tune + 0.20 * stable
+    : 0.30 * detection.clarity + 0.25 * tune + 0.15 * stable + 0.30 * fit;
+  const score = Math.round(100 * raw);
+  return { score: Math.max(0, Math.min(100, score)), note: freqToNote(detection.freq).name, cents, midi, fit };
 }
 /* Quatro cores da pontuação: vermelho péssimo, amarelo regular,
    verde bom, ciano excelente. */
@@ -118,13 +209,98 @@ function finalVerdict(score, gaveUp) {
    estado numérico (0 = terminou, 1 = tocando, 2 = pausado...) ou null.
    Aceita string JSON ou objeto, nos formatos onStateChange/infoDelivery. */
 function parseYouTubePlayerMessage(data) {
+  const info = parseYouTubePlayerInfo(data);
+  return info ? info.state : null;
+}
+/* Estado + tempos do player (duração alimenta a presença: desistir no meio
+   de um vídeo longo perde presença, não só encerra cedo). */
+function parseYouTubePlayerInfo(data) {
   let msg = data;
   if (typeof data === 'string') { try { msg = JSON.parse(data); } catch (e) { return null; } }
   if (!msg || typeof msg !== 'object') return null;
-  if (msg.event === 'onStateChange' && typeof msg.info === 'number') return msg.info;
-  if (msg.event === 'infoDelivery' && msg.info && typeof msg.info.playerState === 'number') return msg.info.playerState;
+  if (msg.event === 'onStateChange' && typeof msg.info === 'number') return { state: msg.info };
+  if (msg.event === 'infoDelivery' && msg.info && typeof msg.info === 'object') {
+    const out = {};
+    if (typeof msg.info.playerState === 'number') out.state = msg.info.playerState;
+    if (typeof msg.info.currentTime === 'number') out.currentTime = msg.info.currentTime;
+    if (typeof msg.info.duration === 'number' && msg.info.duration > 0) out.duration = msg.info.duration;
+    return Object.keys(out).length ? out : null;
+  }
   return null;
 }
+/* ---------- pontuação justa: afinação 70 + presença 30 + combo ----------
+   Régua igual pra todo mundo, sem bônus escondido:
+   - Afinação (até 70): qualidade média dos instantes cantados, com curva
+     calibrada — instante 95 vale ~1, 85 vale ~0,83, 65 vale ~0,53, 40 vale
+     ~0,18, 25 ou menos vale 0. Perfeito não é fácil; desafino leve perde
+     pouco, grande perde muito.
+   - Presença (até 30): fração do tempo cantável em que houve voz detectada.
+     Os primeiros 10s (introdução) não contam contra; se a duração do vídeo
+     é conhecida, desistir no meio perde presença. Silêncio perde.
+   - Combo: 5s seguidos no verde/ciano (>=65) sobem o multiplicador
+     (x2, x3, x4 no teto); vermelho sustentado (1s) ou silêncio (1,5s)
+     quebra. Combo vira bônus de até +7 pontos DENTRO da afinação (nunca
+     passa de 70): premia constância sem distorcer a régua.
+   Sem amostras de microfone = sem nota. */
+function calibratedQuality(score) {
+  const q = Math.max(0, Math.min(1, (score - 25) / 70));
+  return Math.pow(q, 1.15);
+}
+function createComboTracker() {
+  let streak = 0, bad = 0, silent = 0, multiplier = 1, bonus = 0;
+  return {
+    get multiplier() { return multiplier; },
+    get bonus() { return bonus; },
+    reset() { streak = bad = silent = bonus = 0; multiplier = 1; },
+    push(score, dt) {
+      if (!(dt > 0)) return multiplier;
+      if (score == null) { silent += dt; streak = 0; if (silent >= 1.5 - 1e-6) { multiplier = 1; bad = 0; } return multiplier; }
+      silent = 0;
+      if (score >= 65) {
+        streak += dt; bad = 0;
+        multiplier = Math.min(4, 1 + Math.floor((streak + 1e-6) / 5));
+        if (multiplier > 1) bonus = Math.min(7, bonus + (multiplier - 1) * 0.15 * dt);
+      } else if (score < 40) {
+        bad += dt; streak = 0;
+        if (bad >= 1 - 1e-6) multiplier = 1;
+      } else { streak = 0; bad = 0; }
+      return multiplier;
+    }
+  };
+}
+function createSongScorer(opts = {}) {
+  const introGraceSec = opts.introGraceSec ?? 10;
+  const combo = createComboTracker();
+  let startedAt = null, lastAt = null, sungSec = 0, qualitySum = 0, frames = 0, maxCombo = 1;
+  return {
+    get combo() { return combo.multiplier; },
+    get maxCombo() { return maxCombo; },
+    start(nowMs) { startedAt = lastAt = nowMs; sungSec = qualitySum = frames = 0; maxCombo = 1; combo.reset(); },
+    push(score, nowMs) {
+      if (startedAt == null) this.start(nowMs);
+      const dt = Math.max(0, Math.min(1, (nowMs - lastAt) / 1000));
+      lastAt = nowMs;
+      combo.push(score, dt);
+      maxCombo = Math.max(maxCombo, combo.multiplier);
+      if (typeof score === 'number') { sungSec += dt; qualitySum += calibratedQuality(score) * dt; frames++; }
+      return combo.multiplier;
+    },
+    finish(nowMs, durationSec) {
+      if (frames < 5 || sungSec <= 0) return null;
+      const elapsed = startedAt == null ? sungSec : Math.max(0, (nowMs - startedAt) / 1000);
+      const singable = Math.max(1, (durationSec > 0 ? durationSec : elapsed) - introGraceSec);
+      const presenceRatio = Math.max(0, Math.min(1, sungSec / Math.max(singable, sungSec)));
+      const tuningRaw = 70 * (qualitySum / sungSec);
+      const comboBonus = Math.min(combo.bonus, 70 - tuningRaw);
+      const tuning = Math.round(Math.min(70, tuningRaw + Math.max(0, comboBonus)));
+      const presence = Math.round(30 * presenceRatio);
+      return { total: Math.max(0, Math.min(100, tuning + presence)), tuning, presence,
+        comboBonus: Math.round(Math.max(0, comboBonus) * 10) / 10, maxCombo,
+        sungSec: Math.round(sungSec), presenceRatio: Math.round(presenceRatio * 100) / 100 };
+    }
+  };
+}
+/* Compat: média aparada antiga, mantida só pros testes/histórico simples. */
 function finalScore(samples) {
   const valid = samples.filter(s => typeof s === 'number');
   if (valid.length < 5) return null;
@@ -132,6 +308,21 @@ function finalScore(samples) {
   const trim = Math.floor(sorted.length * 0.1);
   const core = sorted.slice(trim, sorted.length - trim || undefined);
   return Math.round(core.reduce((a, b) => a + b, 0) / core.length);
+}
+/* Ranking da noite: acumula por identidade persistente (byId), não por nome
+   nem por conexão — voltar pra sala continua somando pra mesma pessoa. */
+function updateRanking(room, entry) {
+  if (!room.ranking) room.ranking = {};
+  if (entry.score == null) return room.ranking;
+  const key = entry.byId || entry.by;
+  const cur = room.ranking[key] || { byId: key, name: entry.by, total: 0, songs: 0, best: 0 };
+  cur.name = entry.by; cur.total += entry.score; cur.songs++; cur.best = Math.max(cur.best, entry.score);
+  room.ranking[key] = cur;
+  return room.ranking;
+}
+function rankingList(room) {
+  return Object.values((room && room.ranking) || {})
+    .sort((a, b) => b.total - a.total || b.best - a.best || a.name.localeCompare(b.name));
 }
 /* Identidade/reconexão: a pessoa é o clientId persistente, não a conexão.
    Voltar com o mesmo clientId substitui a conexão antiga sem duplicar. */
@@ -173,7 +364,7 @@ function invidiousHostsFromDiscovery(json) {
   return json.filter(([, info]) => info && info.api && info.cors && info.type === 'https' && info.uri && !(info.monitor && info.monitor.down))
     .map(([, info]) => String(info.uri).replace(/\/$/, ''));
 }
-if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery };
+if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, updateRanking, rankingList, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery };
 
 /* ---------- estado ---------- */
 let mode = null;              // 'stage' | 'client'
@@ -184,12 +375,14 @@ let sweepTimer = null, pingTimer = null;
 let room = null;              // estado autoritativo no palco; espelho no cliente
 let conns = new Map();        // palco: peerId -> conn
 let pin = null, pinHash = null, pinShown = false;
-let samples = [];             // amostras da música atual (palco)
+let songScorer = createSongScorer(); // pontuação da música atual (palco)
+let songDuration = 0;         // duração do vídeo (player), pra presença justa
+let phoneCombo = createComboTracker(); let phoneLastAt = 0;
 let micStream = null, micCtx = null, micTimer = null, prevMidi = null;
 let lastMicAt = 0;
 
 function freshRoom(code) {
-  return { code, people: [], queue: [], current: null, history: [], mic: null };
+  return { code, people: [], queue: [], current: null, history: [], mic: null, ranking: {} };
 }
 async function sha(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
@@ -265,7 +458,8 @@ function render() {
     $('queue-empty').style.display = room.queue.length ? 'none' : '';
     $('people').innerHTML = room.people.map(p => `<li>${p.stage ? '🎬' : '🙋'} ${esc(p.name)}${p.connected === false ? ' <span class="small">(reconectando…)</span>' : ''}</li>`).join('');
     $('history').innerHTML = room.history.slice(-8).reverse().map(h =>
-      `<li><span class="who">${esc(h.by)}</span> — ${esc(h.title)}<br><b>${h.score == null ? 'sem nota' : h.score + ' / 100'}</b></li>`).join('') || '<li class="small">Nenhuma nota ainda.</li>';
+      `<li><span class="who">${esc(h.by)}</span> — ${esc(h.title)}<br><b>${h.score == null ? 'sem nota' : h.score + ' / 100'}</b>${h.breakdown ? ` <span class="small">(afinação ${h.breakdown.tuning}/70 · presença ${h.breakdown.presence}/30${h.breakdown.maxCombo > 1 ? ' · combo x' + h.breakdown.maxCombo : ''})</span>` : ''}</li>`).join('') || '<li class="small">Nenhuma nota ainda.</li>';
+    renderRanking();
     $('now-singing').textContent = room.current ? `🎤 ${room.current.by} — ${room.current.title}` : 'Palco livre';
     $('next-up').textContent = room.queue[0] ? `Próximo: ${room.queue[0].by} — ${room.queue[0].title}` : '';
     $('btn-call').disabled = !!room.current || !room.queue.length;
@@ -280,14 +474,39 @@ function render() {
     const myIdx = room.queue.findIndex(it => it.byId ? it.byId === myId : it.by === myName);
     $('client-turn').textContent = room.current && (room.current.byId ? room.current.byId === myId : room.current.by === myName) ? '🎤 É a tua vez!'
       : myIdx >= 0 ? `Tua vez: faltam ${myIdx + (room.current ? 1 : 0)}` : 'Você ainda não pediu';
+    const rank = rankingList(room);
+    const myPos = rank.findIndex(r => r.byId === myId);
+    $('client-ranking').innerHTML = rank.length
+      ? rank.map((r, i) => `<li>${i === 0 ? '👑' : (i + 1) + '.'} <span class="who">${esc(r.name)}</span> — <b>${r.total}</b> <span class="small">(${r.songs} música${r.songs > 1 ? 's' : ''} · melhor ${r.best})</span>${r.byId === myId ? ' <b>(você)</b>' : ''}</li>`).join('')
+      : '<li class="small">Ninguém pontuou ainda. Canta uma pra abrir o placar!</li>';
+    $('client-rank-pos').textContent = myPos >= 0 ? `🏆 Você está em ${myPos + 1}º no ranking da noite (${rank[myPos].total} pontos)` : '';
   }
 }
-function setScore(score, note) {
+function rankingHtml() {
+  const rank = rankingList(room);
+  if (!rank.length) return '<p class="small">Ninguém pontuou ainda.</p>';
+  return '<ol class="ranking-list">' + rank.map((r, i) =>
+    `<li class="${i === 0 ? 'leader' : ''}"><span>${i === 0 ? '👑' : (i + 1) + 'º'}</span> <b>${esc(r.name)}</b> <span class="rank-total">${r.total}</span> <span class="small">${r.songs} música${r.songs > 1 ? 's' : ''} · melhor ${r.best}</span></li>`).join('') + '</ol>';
+}
+function renderRanking() { const el = $('ranking'); if (el) el.innerHTML = rankingHtml(); }
+let rankingTimer = null;
+function showRankingOverlay() {
+  const el = $('ranking-overlay'); if (!el || !rankingList(room).length) return;
+  clearTimeout(rankingTimer);
+  el.innerHTML = `<div class="ranking-card"><h2>🏆 Ranking da noite</h2>${rankingHtml()}<p class="small">Afinação até 70 · presença até 30 · combo premia constância</p></div>`;
+  el.className = 'ranking-overlay';
+  rankingTimer = setTimeout(hideRankingOverlay, 6000);
+}
+function hideRankingOverlay() {
+  clearTimeout(rankingTimer);
+  const el = $('ranking-overlay'); if (el) { el.className = 'hidden'; el.innerHTML = ''; }
+}
+function setScore(score, note, combo) {
   const el = $('score'), label = $('score-label');
-  if (score == null) { el.textContent = '--'; el.className = 'score cyan-t'; label.textContent = 'contador de afinação'; return; }
+  if (score == null) { el.textContent = '--'; el.className = 'score cyan-t'; label.textContent = combo > 1 ? `🔥 combo x${combo} — canta pra manter!` : 'contador de afinação'; return; }
   el.textContent = score;
   el.className = 'score ' + ({ cyan: 'cyan-t', green: 'green', yellow: 'yellow', red: 'red' })[scoreColor(score)];
-  label.textContent = (note ? 'nota ' + note + ' · ' : '') + scoreVerdict(score);
+  label.textContent = (note ? 'nota ' + note + ' · ' : '') + scoreVerdict(score) + (combo > 1 ? ` · 🔥 combo x${combo}` : '');
 }
 function drawScope(wave, score) {
   const cv = $('scope'), ctx = cv.getContext('2d');
@@ -324,7 +543,7 @@ function upsertPerson(id, name, stage, clientId) {
 }
 function startStage(code, roomPin, takeover) {
   mode = 'stage'; pin = roomPin;
-  room = freshRoom(code); samples = [];
+  room = freshRoom(code); songScorer = createSongScorer(); songDuration = 0;
   peer = new Peer(peerIdFor(code), { debug: 0 });
   peer.on('open', async () => {
     pinHash = await sha(code + ':' + pin);
@@ -376,8 +595,11 @@ async function handleStageData(conn, data) {
     broadcast();
   } else if (data.type === 'mic') {
     lastMicAt = Date.now();
-    if (room.current) samples.push(data.score);
-    setScore(data.score, data.note); drawScope(data.wave, data.score);
+    const isSinger = room.current && (!room.current.byId || !data.byId || room.current.byId === data.byId);
+    let combo = data.combo || 1;
+    if (isSinger) combo = songScorer.push(typeof data.score === 'number' ? data.score : null, Date.now());
+    setScore(typeof data.score === 'number' ? data.score : null, data.note, combo);
+    drawScope(data.wave, typeof data.score === 'number' ? data.score : null);
     $('mic-status').textContent = `Microfone: celular de ${data.by} 🎙`;
   } else if (data.type === 'takeover') {
     // Outro aparelho quer virar palco: só com o PIN certo.
@@ -496,10 +718,13 @@ function onYouTubeMessage(event) {
   const iframe = $('yt-player');
   if (!iframe || event.source !== iframe.contentWindow) return;
   if (Number(iframe.dataset.token) !== playerToken) return;
-  if (parseYouTubePlayerMessage(event.data) === 0) finishCurrent(true, 'ended');
+  const info = parseYouTubePlayerInfo(event.data);
+  if (!info) return;
+  if (info.duration) songDuration = info.duration;
+  if (info.state === 0) finishCurrent(true, 'ended');
 }
 let finalScoreTimer = null;
-function showFinalScore(score, by, gaveUp) {
+function showFinalScore(score, by, gaveUp, breakdown) {
   const el = $('final-score'); if (!el) return;
   clearTimeout(finalScoreTimer);
   if (score == null) { el.className = 'hidden'; el.innerHTML = ''; return; }
@@ -507,7 +732,9 @@ function showFinalScore(score, by, gaveUp) {
   el.className = 'final-score ' + color;
   el.innerHTML = `<div class="final-circle"><div class="final-by">🏆 ${esc(by)}</div>` +
     `<div class="final-number">${score}</div><div class="final-of">de 100</div>` +
-    `<div class="final-verdict">${esc(finalVerdict(score, gaveUp))}</div></div>`;
+    `<div class="final-verdict">${esc(finalVerdict(score, gaveUp))}</div>` +
+    (breakdown ? `<div class="final-breakdown">Afinação ${breakdown.tuning}/70 · Presença ${breakdown.presence}/30${breakdown.maxCombo > 1 ? ` · 🔥 combo x${breakdown.maxCombo}` : ''}</div>` : '') +
+    `</div>`;
   finalScoreTimer = setTimeout(hideFinalScore, 6000);
 }
 function hideFinalScore() {
@@ -516,8 +743,8 @@ function hideFinalScore() {
 }
 function callNext() {
   if (!room.queue.length || room.current) return;
-  hideFinalScore();
-  room.current = room.queue.shift(); samples = []; prevMidi = null;
+  hideFinalScore(); hideRankingOverlay();
+  room.current = room.queue.shift(); songScorer = createSongScorer(); songScorer.start(Date.now()); songDuration = 0; prevMidi = null;
   setScore(null); drawScope(null);
   playCurrent(); broadcast();
 }
@@ -526,8 +753,11 @@ function callNext() {
 function finishCurrent(withScore, reason = 'gave-up') {
   if (!room.current) return;
   const gaveUp = reason === 'gave-up';
-  const score = withScore ? finalScore(samples) : null;
-  room.history.push({ ...room.current, score });
+  const breakdown = withScore ? songScorer.finish(Date.now(), songDuration) : null;
+  const score = breakdown ? breakdown.total : null;
+  const entry = { ...room.current, score, breakdown };
+  room.history.push(entry);
+  if (score != null) updateRanking(room, entry);
   msg('stage-msg', score == null
     ? (gaveUp
       ? `😅 Aah, ${esc(room.current.by)}, você desistiu — e sem amostras de microfone, ficou sem nota.`
@@ -536,9 +766,12 @@ function finishCurrent(withScore, reason = 'gave-up') {
       ? `😅 Aah, ${esc(room.current.by)}, você desistiu… mas tirou <b>${score} / 100</b>!`
       : `🏆 ${esc(room.current.by)} tirou <b>${score} / 100</b>!`), true);
   const singer = room.current.by;
-  room.current = null; samples = [];
+  room.current = null; songScorer = createSongScorer(); songDuration = 0;
   setScore(score); playCurrent(); broadcast();
-  if (withScore) showFinalScore(score, singer, gaveUp);
+  if (withScore && score != null) {
+    showFinalScore(score, singer, gaveUp, breakdown);
+    setTimeout(() => { if (room && !room.current) showRankingOverlay(); }, 6200);
+  } else if (reason !== 'skip') showRankingOverlay();
 }
 
 /* ---------- busca no YouTube (sem precisar caçar link) ----------
@@ -668,7 +901,9 @@ async function toggleMic(statusEl, onFrame) {
   $(statusEl).textContent = 'Microfone ligado 🎙 — canta!';
   micTimer = setInterval(() => {
     analyser.getFloatTimeDomainData(buf);
-    const det = tracker.push(detectPitch(buf, micCtx.sampleRate));
+    const raw = detectPitch(buf, micCtx.sampleRate);
+    if (raw) raw.fit = arrangementFit(buf, micCtx.sampleRate, raw.freq);
+    const det = tracker.push(raw);
     // onda fiel: 128 pontos com o pico de cada fatia, normalizada pelo pico
     // da janela (sem achatar nem estourar), preservando o desenho da voz.
     let peak = 0; for (let i = 0; i < buf.length; i++) peak = Math.max(peak, Math.abs(buf[i]));
@@ -702,7 +937,7 @@ function cleanup() {
   conns.clear();
   if (stageConn) try { stageConn.close(); } catch (e) {}
   if (peer) peer.destroy();
-  peer = stageConn = room = pin = pinHash = null; mode = null; samples = [];
+  peer = stageConn = room = pin = pinHash = null; mode = null; songScorer = createSongScorer(); songDuration = 0;
 }
 
 function renderResume() {
@@ -752,20 +987,23 @@ if (typeof document !== 'undefined') {
 
   $('btn-stage-mic').onclick = async e => {
     const on = await toggleMic('mic-status', (f, wave) => {
-      if (!f) return;
       lastMicAt = Date.now();
-      if (room && room.current) samples.push(f.score);
-      setScore(f.score, f.note); drawScope(wave, f.score);
+      const combo = room && room.current ? songScorer.push(f ? f.score : null, Date.now()) : 1;
+      setScore(f ? f.score : null, f && f.note, combo); drawScope(wave, f ? f.score : null);
     });
     e.target.textContent = on ? '🎙 Desligar microfone do palco' : '🎙 Ligar microfone do palco';
   };
   $('btn-phone-mic').onclick = async e => {
+    phoneCombo = createComboTracker(); phoneLastAt = Date.now();
     const on = await toggleMic('phone-mic-status', (f, wave) => {
-      if (!f) return;
+      const now = Date.now();
+      const combo = phoneCombo.push(f ? f.score : null, Math.min(1, (now - phoneLastAt) / 1000));
+      phoneLastAt = now;
       const el = $('client-score');
-      el.textContent = f.score;
-      el.className = 'score ' + ({ cyan: 'cyan-t', green: 'green', yellow: 'yellow', red: 'red' })[scoreColor(f.score)];
-      sendToStage({ type: 'mic', by: myName, byId: myId, score: f.score, note: f.note, wave });
+      el.textContent = f ? f.score : '--';
+      el.className = 'score ' + (f ? ({ cyan: 'cyan-t', green: 'green', yellow: 'yellow', red: 'red' })[scoreColor(f.score)] : 'cyan-t');
+      $('client-combo').textContent = combo > 1 ? `🔥 combo x${combo} — mantém no verde/ciano!` : 'combo: canta 5s no verde/ciano pra multiplicar';
+      sendToStage({ type: 'mic', by: myName, byId: myId, score: f ? f.score : null, note: f && f.note, combo, wave });
     });
     e.target.textContent = on ? '🎙 Desligar microfone do celular' : '🎙 Usar meu celular como microfone';
   };

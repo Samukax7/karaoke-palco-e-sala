@@ -15,8 +15,22 @@ microfone liberado pelo navegador.
   círculo some sozinho depois de alguns segundos. Avisos
   de evento (alguém entrou/voltou, pedido enviado) também somem depois de
   5 segundos, deixando a tela limpa; só mensagens que exigem ação ficam.
-  Busca, fila, quem está na sala e últimas notas abrem num
+  Busca, fila, quem está na sala, ranking e últimas notas abrem num
   painel lateral recolhível (botões 🔎 Buscar e 🎵 Fila), sem esconder o vídeo.
+- **Pontuação justa (mesma régua pra todos):** nota da música de 0 a 100 =
+  **afinação até 70 + presença até 30**, com a decomposição mostrada no
+  círculo final. Afinação usa curva calibrada (instante excelente vale quase
+  tudo, desafino leve perde pouco, grande perde muito); presença é a fração
+  do tempo cantável em que houve voz — silêncio perde, os 10 primeiros
+  segundos de introdução não contam contra, e desistir no meio de um vídeo
+  longo perde presença. **Combo:** 5 segundos seguidos no verde/ciano sobem
+  o multiplicador (x2, x3, x4), visível no palco e no celular; vermelho
+  sustentado ou silêncio quebra. O combo vira bônus de até **+7 pontos
+  dentro da afinação** (nunca passa de 70). Sem amostras de microfone, sem
+  nota.
+- **Ranking da noite 🏆:** cada pessoa acumula as notas pela identidade
+  persistente; o palco mostra o placar entre as músicas (e no painel), com
+  coroa 👑 pro líder, e cada cliente vê sua posição no celular.
 - **Sala com cadastro:** criar o palco gera **código da sala + PIN**. Com
   código + PIN, qualquer aparelho retoma o mesmo palco (mesma fila).
 - **Clientes (até 10):** entram pelo celular só com o código, buscam a música
@@ -105,10 +119,19 @@ microfone sem HTTPS. O teste completo de microfone é no link hospedado.
 
 ## Limitações reais (honestidade)
 
-- **A nota é estimativa de festa.** O navegador não captura o áudio do
-  YouTube direto; o microfone ouve voz + acompanhamento do ambiente, e a
-  pontuação vem da clareza harmônica e da estabilidade da nota detectada.
-  Funciona pra brincadeira do contador de cores, não é medida de conservatório.
+- **A nota é estimativa de festa, com régua justa.** O navegador não captura
+  o áudio do YouTube direto; o microfone ouve voz + acompanhamento do
+  ambiente. A afinação instantânea combina clareza harmônica, distância da
+  nota, estabilidade e um **encaixe voz × arranjo**: por FFT, o app acha os
+  picos do acompanhamento fora dos harmônicos da voz, monta o croma (energia
+  por classe de nota) do arranjo e mede quanto a nota cantada pertence a ele
+  — voz no acorde encaixa, meio-tom fora não. Esse encaixe tem peso limitado
+  (30% do instante) e, se o arranjo não for identificável no espectro, ele
+  simplesmente não entra (fallback pra clareza/afinação). É uma estimativa
+  honesta a partir do som da sala, não uma leitura da partitura: acompanhamento
+  muito alto/baixo, eco ou outra pessoa cantando junto podem enviesar. A
+  régua (70/30, combo, cores) é a mesma pra todo mundo, mas não é medida de
+  conservatório.
 - **Busca sem chave de API** depende de instâncias públicas do Piped/
   Invidious (e, na Vercel, da função serverless que lê a página pública do
   YouTube). São serviços de terceiros sem garantia: podem cair ou ser

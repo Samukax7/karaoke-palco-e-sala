@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('assert');
-const { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery } = require('./app.js');
+const { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, updateRanking, rankingList, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery } = require('./app.js');
 
 // código e PIN
 assert.strictEqual(makeCode(() => 0).length, 4);
@@ -176,4 +176,116 @@ const hosts = invidiousHostsFromDiscovery([
 ]);
 assert.deepStrictEqual(hosts, ['https://a.example'], 'só instância https com API+CORS e no ar');
 
-console.log('Todos os testes passaram ✔ (código/PIN, links, detector preciso + tracker, quatro cores, fim do vídeo/desistência, identidade/reconexão e busca)');
+
+// ---------- pontuação justa: afinação 70 + presença 30 + combo ----------
+function sing(scorer, score, seconds, startMs) {
+  let t = startMs;
+  for (let i = 0; i < seconds * 10; i++) { t += 100; scorer.push(score, t); }
+  return t;
+}
+// curva calibrada: perfeito não é fácil, desafino leve perde pouco, grande perde muito
+assert.ok(calibratedQuality(95) > 0.95);
+assert.ok(calibratedQuality(85) > 0.78 && calibratedQuality(85) < 0.9);
+assert.ok(calibratedQuality(65) > 0.45 && calibratedQuality(65) < 0.62);
+assert.ok(calibratedQuality(40) < 0.25);
+assert.strictEqual(calibratedQuality(25), 0);
+// cantou bem a música toda (60s, sem graça de introdução): nota alta, decomposta
+{
+  const sc = createSongScorer({ introGraceSec: 0 }); sc.start(0);
+  const end = sing(sc, 92, 60, 0);
+  const r = sc.finish(end, 60);
+  assert.ok(r && r.total >= 90, 'bem cantado a música toda tem que dar nota alta: ' + JSON.stringify(r));
+  assert.ok(r.tuning <= 70 && r.presence === 30, 'decomposição 70/30: ' + JSON.stringify(r));
+  assert.strictEqual(r.total, r.tuning + r.presence);
+}
+// presença pune silêncio: cantou metade, calou metade
+{
+  const sc = createSongScorer({ introGraceSec: 0 }); sc.start(0);
+  let t = sing(sc, 92, 30, 0); t = sing(sc, null, 30, t);
+  const r = sc.finish(t, 60);
+  assert.ok(r.presence >= 13 && r.presence <= 17, 'metade em silêncio = metade da presença: ' + JSON.stringify(r));
+  const full = (() => { const s2 = createSongScorer({ introGraceSec: 0 }); s2.start(0); return s2.finish(sing(s2, 92, 60, 0), 60); })();
+  assert.ok(r.total < full.total - 10, 'calar metade tem que custar caro');
+}
+// desistir no meio de vídeo longo perde presença (duração conhecida)
+{
+  const sc = createSongScorer({ introGraceSec: 10 }); sc.start(0);
+  const end = sing(sc, 95, 20, 0);
+  const r = sc.finish(end, 210);
+  assert.ok(r.presence <= 4, 'desistiu aos 20s de 3min30: presença baixa: ' + JSON.stringify(r));
+}
+// sem amostras = sem nota
+{
+  const sc = createSongScorer({ introGraceSec: 0 }); sc.start(0);
+  assert.strictEqual(sc.finish(sing(sc, null, 30, 0), 30), null);
+}
+// combo sobe no verde/ciano, quebra no vermelho sustentado e no silêncio, tem teto
+{
+  const c = createComboTracker();
+  for (let i = 0; i < 49; i++) c.push(80, 0.1);
+  assert.strictEqual(c.multiplier, 1, 'antes de 5s ainda é x1');
+  c.push(80, 0.1);
+  assert.strictEqual(c.multiplier, 2, '5s no verde = x2');
+  for (let i = 0; i < 200; i++) c.push(90, 0.1);
+  assert.strictEqual(c.multiplier, 4, 'teto x4');
+  assert.ok(c.bonus > 0 && c.bonus <= 7, 'bônus limitado a +7: ' + c.bonus);
+  for (let i = 0; i < 10; i++) c.push(20, 0.1);
+  assert.strictEqual(c.multiplier, 1, 'vermelho sustentado quebra o combo');
+  for (let i = 0; i < 50; i++) c.push(85, 0.1);
+  assert.strictEqual(c.multiplier, 2);
+  for (let i = 0; i < 15; i++) c.push(null, 0.1);
+  assert.strictEqual(c.multiplier, 1, 'silêncio quebra o combo');
+}
+// combo premia constância dentro do teto da afinação
+{
+  const steady = createSongScorer({ introGraceSec: 0 }); steady.start(0);
+  const rSteady = steady.finish(sing(steady, 78, 60, 0), 60);
+  const choppy = createSongScorer({ introGraceSec: 0 }); choppy.start(0);
+  let t = 0;
+  for (let k = 0; k < 6; k++) { t = sing(choppy, 78, 4, t); t = sing(choppy, 50, 6, t); }
+  const rChoppy = choppy.finish(t, 60);
+  assert.ok(rSteady.maxCombo >= 4 && rSteady.comboBonus > 0, 'constância gera combo/bônus');
+  assert.ok(rSteady.tuning <= 70, 'afinação nunca passa de 70');
+  assert.ok(rSteady.total > rChoppy.total, 'constante ganha de intermitente');
+}
+// ranking acumula por identidade, líder primeiro, sem nota não soma
+{
+  const r2 = { ranking: {} };
+  updateRanking(r2, { by: 'Lukas', byId: 'u-1', score: 80 });
+  updateRanking(r2, { by: 'Lukas', byId: 'u-1', score: 90 });
+  updateRanking(r2, { by: 'Ana', byId: 'u-2', score: 95 });
+  updateRanking(r2, { by: 'Ana', byId: 'u-2', score: null });
+  const list = rankingList(r2);
+  assert.strictEqual(list[0].byId, 'u-1', 'duas músicas boas lideram');
+  assert.strictEqual(list[0].total, 170); assert.strictEqual(list[0].songs, 2); assert.strictEqual(list[0].best, 90);
+  assert.strictEqual(list[1].total, 95); assert.strictEqual(list[1].songs, 1);
+}
+// encaixe voz x arranjo: mesma nota do acorde > meio-tom fora; sem arranjo = null
+function mix(voiceFreq, chordFreqs, n = 4096, sr = 48000) {
+  const buf = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / sr;
+    buf[i] = 0.45 * Math.sin(2 * Math.PI * voiceFreq * t) + 0.2 * Math.sin(4 * Math.PI * voiceFreq * t);
+    for (const f of chordFreqs) buf[i] += 0.28 * Math.sin(2 * Math.PI * f * t) + 0.1 * Math.sin(4 * Math.PI * f * t);
+  }
+  return buf;
+}
+{
+  const chordC = [261.63, 329.63, 392.00]; // Dó maior
+  const inTune = arrangementFit(mix(523.25, chordC), 48000, 523.25);       // voz em Dó
+  const offKey = arrangementFit(mix(554.37, chordC), 48000, 554.37);       // voz em Dó#
+  const detuned = arrangementFit(mix(523.25 * Math.pow(2, 45 / 1200), chordC), 48000, 523.25 * Math.pow(2, 45 / 1200));
+  assert.ok(inTune != null && offKey != null, 'arranjo identificável nos dois casos');
+  assert.ok(inTune > offKey + 0.25, `afinado com o arranjo tem que encaixar mais: ${inTune} vs ${offKey}`);
+  assert.ok(inTune > detuned, 'voz desafinada 45 cents encaixa menos que no tom');
+  assert.strictEqual(arrangementFit(toneN(440, 4096), 48000, 440), null, 'voz sozinha, sem arranjo: null (fallback)');
+  // e o encaixe entra na nota instantânea na direção certa
+  const goodFit = frameScore({ freq: 523.25, clarity: 0.9, fit: inTune }, 72);
+  const badFit = frameScore({ freq: 554.37, clarity: 0.9, fit: offKey }, 73);
+  assert.ok(goodFit.score > badFit.score, 'encaixe bom pontua mais que encaixe ruim');
+}
+// duração do player alimenta a presença
+assert.deepStrictEqual(parseYouTubePlayerInfo({ event: 'infoDelivery', info: { playerState: 1, currentTime: 12.5, duration: 213 } }),
+  { state: 1, currentTime: 12.5, duration: 213 });
+
+console.log('Todos os testes passaram ✔ (código/PIN, links, detector preciso + tracker, quatro cores, fim do vídeo/desistência, identidade/reconexão, busca e pontuação justa 70/30+combo+ranking+encaixe)');

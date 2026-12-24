@@ -52,6 +52,14 @@ body.stage-mode .wrap{max-width:none;padding:0}
 .final-score.red .final-number{color:var(--red);text-shadow:0 0 44px #ef4444cc}
 .final-of{color:var(--muted);font-weight:800;letter-spacing:.24em}
 .final-verdict{margin-top:.35em;font-size:clamp(1.1rem,3.6vmin,1.8rem);font-weight:900}
+.final-breakdown{margin-top:.45em;color:var(--muted);font-weight:800;font-size:clamp(.95rem,2.8vmin,1.25rem)}
+.ranking-overlay{position:absolute;inset:0;z-index:8;display:grid;place-items:center;pointer-events:none;background:radial-gradient(circle at 50% 50%,rgba(5,2,12,.18),rgba(5,2,12,.58) 78%)}
+.ranking-card{width:min(560px,92vw);background:rgba(21,8,38,.95);border:2px solid var(--cyan);border-radius:26px;padding:22px 26px;box-shadow:0 0 50px #22d3ee55;animation:final-pop .45s cubic-bezier(.2,1.6,.4,1)}
+.ranking-card h2{margin:0 0 12px;text-align:center}
+.ranking-list{list-style:none;margin:0;padding:0;display:grid;gap:8px;font-size:1.15rem}
+.ranking-list li{display:flex;gap:10px;align-items:baseline;background:#0d0518;border:1px solid var(--line);border-radius:14px;padding:9px 13px}
+.ranking-list li.leader{border-color:var(--yellow);box-shadow:0 0 22px #facc1555}
+.ranking-list .rank-total{margin-left:auto;font-size:1.45rem;font-weight:900;color:var(--cyan)}
 .badge{pointer-events:auto}
 .stage-top .code{font-size:clamp(1.8rem,4.5vw,3.2rem);line-height:1}
 .stage-top .pin{font-size:1rem}
@@ -126,7 +134,7 @@ canvas#scope{width:100%;height:150px;background:#05020c;border:2px solid var(--l
     </div>
   </div>
   <p class="small">Este navegador lembra quem você é: se fechar a aba ou cair a conexão, volta pelo botão de retorno e continua sendo você, sem duplicar na sala.</p>
-  <p class="small">O microfone é pedido pelo navegador na hora de cantar — no palco ou no celular de quem canta. A nota é estimada pelo encaixe da voz com o acompanhamento que o microfone ouve; é brincadeira de festa, não exame de conservatório. 😉</p>
+  <p class="small">O microfone é pedido pelo navegador na hora de cantar — no palco ou no celular de quem canta. A nota é justa e igual pra todos: <b>afinação até 70 + presença até 30</b>, com combo pra quem sustenta o verde/ciano — e o ranking da noite coroa o líder 👑. A afinação é estimada pelo encaixe da voz com o acompanhamento que o microfone ouve; é brincadeira de festa, não exame de conservatório. 😉</p>
 </section>
 
 <!-- PALCO: vídeo em tela cheia + interface sobreposta -->
@@ -150,6 +158,7 @@ canvas#scope{width:100%;height:150px;background:#05020c;border:2px solid var(--l
   <div id="stage-msg"></div>
   <div id="stage-toast" aria-live="polite"></div>
   <div id="final-score" class="hidden" aria-live="polite"></div>
+  <div id="ranking-overlay" class="hidden" aria-live="polite"></div>
 
   <aside class="stage-drawer" id="stage-drawer" aria-hidden="true" inert>
     <button class="secondary drawer-close" id="btn-drawer-close">✕ Fechar painel — voltar pro vídeo</button>
@@ -163,6 +172,8 @@ canvas#scope{width:100%;height:150px;background:#05020c;border:2px solid var(--l
     </div>
     <div class="panel" id="drawer-queue"><h3>Fila da festa</h3><ul class="queue" id="queue"></ul><p class="small" id="queue-empty">Ninguém pediu ainda. Quem vai ser o primeiro?</p></div>
     <div class="panel"><h3>Na sala</h3><ul class="queue" id="people"></ul></div>
+    <div class="panel"><h3>🏆 Ranking da noite</h3><div id="ranking"></div>
+      <p class="small">Nota justa, mesma régua pra todos: <b>afinação até 70</b> + <b>presença até 30</b> (cantar a música toda conta; silêncio perde). Combo: 5s no verde/ciano sobe o multiplicador (x2, x3, x4) e vira bônus de até +7 dentro da afinação; vermelho sustentado ou silêncio quebra.</p></div>
     <div class="panel"><h3>Últimas notas</h3><ul class="queue" id="history"></ul></div>
   </aside>
 
@@ -195,6 +206,8 @@ canvas#scope{width:100%;height:150px;background:#05020c;border:2px solid var(--l
     <p class="small" id="phone-mic-status">Quando for tua vez, liga aqui: teu celular ouve tua voz, mede a afinação e manda só os dados pro palco. A voz não é transmitida nem gravada.</p>
     <div class="score cyan-t" id="client-score" style="font-size:3.4rem">--</div>
     <div class="score-label">tua afinação ao vivo</div>
+    <div class="score-label" id="client-combo">combo: canta 5s no verde/ciano pra multiplicar</div>
+    <p class="small" id="client-rank-pos"></p>
   </div>
   <div class="panel">
     <h3>Pedir música no YouTube</h3>
@@ -205,6 +218,8 @@ canvas#scope{width:100%;height:150px;background:#05020c;border:2px solid var(--l
     <div class="row" style="margin-top:8px"><input id="client-link" placeholder="https://www.youtube.com/watch?v=..."><button class="secondary" data-link="client">Pedir pelo link</button></div></details>
   </div>
   <div class="panel"><h3>Fila da festa</h3><ul class="queue" id="client-queue"></ul></div>
+  <div class="panel"><h3>🏆 Ranking da noite</h3><ul class="queue" id="client-ranking"></ul>
+    <p class="small">Nota: afinação até 70 + presença até 30. Combo x2–x4 premia constância (bônus de até +7 na afinação).</p></div>
   <p><button class="secondary" id="btn-leave-client">Sair da festa</button></p>
 </section>
 
