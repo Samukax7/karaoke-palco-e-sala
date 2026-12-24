@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('assert');
-const { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, updateRanking, rankingList, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery } = require('./app.js');
+const { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery } = require('./app.js');
 
 // código e PIN
 assert.strictEqual(makeCode(() => 0).length, 4);
@@ -212,7 +212,7 @@ assert.strictEqual(calibratedQuality(25), 0);
   const sc = createSongScorer({ introGraceSec: 10 }); sc.start(0);
   const end = sing(sc, 95, 20, 0);
   const r = sc.finish(end, 210);
-  assert.ok(r.presence <= 4, 'desistiu aos 20s de 3min30: presença baixa: ' + JSON.stringify(r));
+  assert.ok(r.presence <= 5, 'desistiu aos 20s de 3min30: presença baixa: ' + JSON.stringify(r));
 }
 // sem amostras = sem nota
 {
@@ -260,6 +260,71 @@ assert.strictEqual(calibratedQuality(25), 0);
   assert.strictEqual(list[0].total, 170); assert.strictEqual(list[0].songs, 2); assert.strictEqual(list[0].best, 90);
   assert.strictEqual(list[1].total, 95); assert.strictEqual(list[1].songs, 1);
 }
+
+// presença por janelas + perdão: solos/respiros não punem, sumir pune
+{
+  // música de 3min com solos: canta, 30s de solo, canta, 15s de ponte, canta até o fim
+  const sc = createSongScorer({ introGraceSec: 10 }); sc.start(0);
+  let t = sing(sc, 90, 60, 0); t = sing(sc, null, 30, t); t = sing(sc, 90, 45, t);
+  t = sing(sc, null, 15, t); t = sing(sc, 90, 30, t);
+  const r = sc.finish(t, 180);
+  assert.ok(r.presence >= 27, 'cantou a música toda com solos = presença quase cheia: ' + JSON.stringify(r));
+  // silêncios curtos espalhados não punem
+  const sc2 = createSongScorer({ introGraceSec: 0 }); sc2.start(0);
+  let t2 = 0;
+  for (let k = 0; k < 6; k++) { t2 = sing(sc2, 90, 7, t2); t2 = sing(sc2, null, 3, t2); }
+  assert.strictEqual(sc2.finish(t2, 60).presence, 30, 'respiros curtos: presença cheia');
+  // buracão interno de 60s pune, mas menos que sumir de vez
+  const sc3 = createSongScorer({ introGraceSec: 0 }); sc3.start(0);
+  let t3 = sing(sc3, 90, 60, 0); t3 = sing(sc3, null, 60, t3); t3 = sing(sc3, 90, 60, t3);
+  const r3 = sc3.finish(t3, 180);
+  assert.ok(r3.presence >= 20 && r3.presence <= 25, 'buracão de 60s perde parte da presença: ' + JSON.stringify(r3));
+  // função pura: janela sem voz no fim não é perdoada
+  assert.ok(presenceRatioFromIntervals([[10, 40]], 170, { introGraceSec: 10 }) < 0.25, 'sumiu depois de cantar pouco: presença baixa');
+  assert.strictEqual(presenceRatioFromIntervals([], 170), 0);
+}
+// rock meter GH3: zonas, agulha e ciano só após 30s contínuos no verde
+{
+  assert.strictEqual(rockMeterZone(20), 'red'); assert.strictEqual(rockMeterZone(50), 'yellow');
+  assert.strictEqual(rockMeterZone(70), 'green'); assert.strictEqual(rockMeterZone(95), 'green', 'ciano mora no verde do mostrador');
+  assert.strictEqual(rockMeterZone(null), 'red');
+  assert.ok(rockMeterAngle(0) < rockMeterAngle(40) && rockMeterAngle(40) < rockMeterAngle(65) && rockMeterAngle(65) < rockMeterAngle(100));
+  const m = createRockMeter();
+  let out;
+  for (let i = 0; i < 299; i++) out = m.push(80, 0.1);
+  assert.strictEqual(out.cyan, false, 'antes de 30s no verde ainda não acende');
+  out = m.push(80, 0.1);
+  assert.strictEqual(out.cyan, true, '30s contínuos no verde acende ciano');
+  out = m.push(50, 0.1);
+  assert.strictEqual(out.cyan, false, 'saiu do verde: ciano apaga e zera');
+  for (let i = 0; i < 200; i++) out = m.push(80, 0.1);
+  assert.strictEqual(out.cyan, false, 'contagem recomeçou do zero');
+  for (let i = 0; i < 100; i++) out = m.push(80, 0.1);
+  assert.strictEqual(out.cyan, true, 'novos 30s no verde reacendem');
+  out = m.push(null, 0.1);
+  assert.strictEqual(out.cyan, false, 'silêncio apaga o ciano');
+}
+// multiplicador do campeão: 2X, 4X, 6X... prestígio, sem mexer nos pontos
+{
+  const room = { ranking: {}, champion: null };
+  updateRanking(room, { by: 'Lukas', byId: 'u-1', score: 80 });
+  assert.strictEqual(championMult(room), 2, 'virou líder cantando bem: 2X');
+  updateRanking(room, { by: 'Ana', byId: 'u-2', score: 70 });
+  assert.strictEqual(championMult(room), 2, 'outra pessoa cantar não mexe no selo do líder');
+  updateRanking(room, { by: 'Lukas', byId: 'u-1', score: 85 });
+  assert.strictEqual(championMult(room), 4, 'líder cantou bem de novo e seguiu em 1º: 4X');
+  updateRanking(room, { by: 'Lukas', byId: 'u-1', score: 90 });
+  assert.strictEqual(championMult(room), 6, 'mais uma rodada boa: 6X');
+  const totalBefore = rankingList(room)[0].total;
+  updateRanking(room, { by: 'Lukas', byId: 'u-1', score: 50 });
+  assert.strictEqual(championMult(room), 0, 'líder cantou mal: selo reseta');
+  assert.strictEqual(rankingList(room)[0].total, totalBefore + 50, 'multiplicador não altera pontos');
+  updateRanking(room, { by: 'Ana', byId: 'u-2', score: 100 });
+  updateRanking(room, { by: 'Ana', byId: 'u-2', score: 100 });
+  updateRanking(room, { by: 'Ana', byId: 'u-2', score: 100 });
+  assert.strictEqual(rankingList(room)[0].byId, 'u-2', 'Ana assumiu a liderança');
+  assert.strictEqual(championMult(room), 2, 'nova líder cantando bem nasce 2X (não herda o selo antigo)');
+}
 // encaixe voz x arranjo: mesma nota do acorde > meio-tom fora; sem arranjo = null
 function mix(voiceFreq, chordFreqs, n = 4096, sr = 48000) {
   const buf = new Float32Array(n);
@@ -288,4 +353,4 @@ function mix(voiceFreq, chordFreqs, n = 4096, sr = 48000) {
 assert.deepStrictEqual(parseYouTubePlayerInfo({ event: 'infoDelivery', info: { playerState: 1, currentTime: 12.5, duration: 213 } }),
   { state: 1, currentTime: 12.5, duration: 213 });
 
-console.log('Todos os testes passaram ✔ (código/PIN, links, detector preciso + tracker, quatro cores, fim do vídeo/desistência, identidade/reconexão, busca e pontuação justa 70/30+combo+ranking+encaixe)');
+console.log('Todos os testes passaram ✔ (código/PIN, links, detector preciso + tracker, quatro cores, fim do vídeo/desistência, identidade/reconexão, busca e pontuação justa 70/30 presença por janelas+perdão, rock meter GH3, multiplicador do campeão, combo+ranking+encaixe)');

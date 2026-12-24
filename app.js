@@ -234,9 +234,14 @@ function parseYouTubePlayerInfo(data) {
      calibrada — instante 95 vale ~1, 85 vale ~0,83, 65 vale ~0,53, 40 vale
      ~0,18, 25 ou menos vale 0. Perfeito não é fácil; desafino leve perde
      pouco, grande perde muito.
-   - Presença (até 30): fração do tempo cantável em que houve voz detectada.
-     Os primeiros 10s (introdução) não contam contra; se a duração do vídeo
-     é conhecida, desistir no meio perde presença. Silêncio perde.
+   - Presença (até 30): janelas + perdão de silêncio, porque nem toda música
+     tem voz o tempo todo. O tempo cantável (depois dos 10s de introdução) é
+     dividido em janelas de 15s: cantou pelo menos ~2s numa janela, ela vale
+     inteira. Silêncio entre trechos cantados tem os primeiros 20s perdoados
+     (respiro, solo, ponte não punem); só o que passar de 20s seguidos de
+     silêncio interno perde. Silêncio no fim (sumiu/desistiu) não é perdoado:
+     janelas depois da última voz contam contra, e desistir no meio de um
+     vídeo longo perde presença de verdade.
    - Combo: 5s seguidos no verde/ciano (>=65) sobem o multiplicador
      (x2, x3, x4 no teto); vermelho sustentado (1s) ou silêncio (1,5s)
      quebra. Combo vira bônus de até +7 pontos DENTRO da afinação (nunca
@@ -268,28 +273,71 @@ function createComboTracker() {
     }
   };
 }
+/* Presença por janelas (15s) + perdão de silêncio interno (20s).
+   intervals: trechos cantados [início, fim] em segundos desde o começo da
+   música; singableSec: tempo cantável já sem a introdução. */
+function presenceRatioFromIntervals(intervals, singableSec, opts = {}) {
+  const intro = opts.introGraceSec ?? 10;
+  const winSec = opts.windowSec ?? 15;
+  const forgiveSec = opts.forgiveSec ?? 20;
+  const singable = Math.max(1, singableSec);
+  const end = intro + singable;
+  const sung = (intervals || [])
+    .map(([a, b]) => [Math.max(intro, a), Math.min(end, b)])
+    .filter(([a, b]) => b > a)
+    .sort((a, b) => a[0] - b[0]);
+  const merged = [];
+  for (const iv of sung) {
+    const last = merged[merged.length - 1];
+    if (last && iv[0] <= last[1] + 0.05) last[1] = Math.max(last[1], iv[1]);
+    else merged.push([...iv]);
+  }
+  if (!merged.length) return 0;
+  // Trechos perdoados: os primeiros 20s de cada silêncio ENTRE trechos
+  // cantados. Silêncio antes da primeira voz (depois da intro) e depois da
+  // última (sumiu/desistiu) não entra no perdão.
+  const forgiven = [];
+  for (let i = 0; i + 1 < merged.length; i++) {
+    const gapStart = merged[i][1], gapEnd = merged[i + 1][0];
+    if (gapEnd > gapStart) forgiven.push([gapStart, Math.min(gapEnd, gapStart + forgiveSec)]);
+  }
+  const overlap = (list, a, b) => list.reduce((sum, [x, y]) => sum + Math.max(0, Math.min(y, b) - Math.max(x, a)), 0);
+  const windows = Math.max(1, Math.ceil(singable / winSec));
+  let credit = 0;
+  for (let w = 0; w < windows; w++) {
+    const a = intro + w * winSec, b = Math.min(end, a + winSec), len = Math.max(0.001, b - a);
+    const sungHere = overlap(merged, a, b);
+    if (sungHere >= 2) { credit += 1; continue; }
+    credit += Math.min(1, sungHere / 2 + overlap(forgiven, a, b) / len);
+  }
+  return Math.max(0, Math.min(1, credit / windows));
+}
 function createSongScorer(opts = {}) {
   const introGraceSec = opts.introGraceSec ?? 10;
   const combo = createComboTracker();
-  let startedAt = null, lastAt = null, sungSec = 0, qualitySum = 0, frames = 0, maxCombo = 1;
+  let startedAt = null, lastAt = null, sungSec = 0, qualitySum = 0, frames = 0, maxCombo = 1, intervals = [];
   return {
     get combo() { return combo.multiplier; },
     get maxCombo() { return maxCombo; },
-    start(nowMs) { startedAt = lastAt = nowMs; sungSec = qualitySum = frames = 0; maxCombo = 1; combo.reset(); },
+    start(nowMs) { startedAt = lastAt = nowMs; sungSec = qualitySum = frames = 0; maxCombo = 1; intervals = []; combo.reset(); },
     push(score, nowMs) {
       if (startedAt == null) this.start(nowMs);
       const dt = Math.max(0, Math.min(1, (nowMs - lastAt) / 1000));
       lastAt = nowMs;
       combo.push(score, dt);
       maxCombo = Math.max(maxCombo, combo.multiplier);
-      if (typeof score === 'number') { sungSec += dt; qualitySum += calibratedQuality(score) * dt; frames++; }
+      if (typeof score === 'number') {
+        sungSec += dt; qualitySum += calibratedQuality(score) * dt; frames++;
+        const t = (nowMs - startedAt) / 1000;
+        intervals.push([Math.max(0, t - dt), t]);
+      }
       return combo.multiplier;
     },
     finish(nowMs, durationSec) {
       if (frames < 5 || sungSec <= 0) return null;
       const elapsed = startedAt == null ? sungSec : Math.max(0, (nowMs - startedAt) / 1000);
       const singable = Math.max(1, (durationSec > 0 ? durationSec : elapsed) - introGraceSec);
-      const presenceRatio = Math.max(0, Math.min(1, sungSec / Math.max(singable, sungSec)));
+      const presenceRatio = presenceRatioFromIntervals(intervals, singable, { introGraceSec });
       const tuningRaw = 70 * (qualitySum / sungSec);
       const comboBonus = Math.min(combo.bonus, 70 - tuningRaw);
       const tuning = Math.round(Math.min(70, tuningRaw + Math.max(0, comboBonus)));
@@ -297,6 +345,40 @@ function createSongScorer(opts = {}) {
       return { total: Math.max(0, Math.min(100, tuning + presence)), tuning, presence,
         comboBonus: Math.round(Math.max(0, comboBonus) * 10) / 10, maxCombo,
         sungSec: Math.round(sungSec), presenceRatio: Math.round(presenceRatio * 100) / 100 };
+    }
+  };
+}
+/* ---------- rock meter estilo Guitar Hero 3 ----------
+   Mostrador com três zonas (vermelho <40, amarelo 40–64, verde >=65; nota
+   ciano também mora no verde). A agulha aponta conforme a nota ao vivo.
+   A peça inteira só acende CIANO depois de 30s CONTÍNUOS no verde; sair do
+   verde (ou silêncio) apaga o ciano e zera a contagem. */
+function rockMeterAngle(score) {
+  if (typeof score !== 'number') return -55;
+  const s = Math.max(0, Math.min(100, score));
+  if (s < 40) return -55 + (s / 40) * 37;          // vermelho: -55..-18
+  if (s < 65) return -18 + ((s - 40) / 25) * 36;   // amarelo:  -18..18
+  return 18 + ((s - 65) / 35) * 37;                // verde:     18..55
+}
+function rockMeterZone(score) {
+  if (typeof score !== 'number' || score < 40) return 'red';
+  return score < 65 ? 'yellow' : 'green';
+}
+function createRockMeter(opts = {}) {
+  const cyanAfterSec = opts.cyanAfterSec ?? 30;
+  let greenSec = 0, angle = -55;
+  return {
+    get greenSec() { return greenSec; },
+    get cyan() { return greenSec >= cyanAfterSec - 1e-6; },
+    reset() { greenSec = 0; angle = -55; },
+    push(score, dt) {
+      const zone = rockMeterZone(score);
+      if (zone === 'green' && dt > 0) greenSec += dt; else if (zone !== 'green') greenSec = 0;
+      const target = rockMeterAngle(score);
+      // agulha com inércia: persegue o alvo sem teletransportar
+      const k = dt > 0 ? Math.min(1, dt * 6) : 1;
+      angle += (target - angle) * k;
+      return { angle, zone, cyan: this.cyan, greenSec };
     }
   };
 }
@@ -311,14 +393,43 @@ function finalScore(samples) {
 }
 /* Ranking da noite: acumula por identidade persistente (byId), não por nome
    nem por conexão — voltar pra sala continua somando pra mesma pessoa. */
+/* Multiplicador do campeão (prestígio, NÃO mexe nos pontos): o líder do
+   ranking exibe 2X, 4X, 6X... Cada rodada (música pontuada) em que o líder
+   canta bem (nota >= 65, verde pra cima) E continua em primeiro, sobe +2X.
+   Virar líder cantando bem já nasce 2X. Se o líder canta mal (<65) ou perde
+   a liderança, o multiplicador reseta (novo líder começa do 2X se cantou
+   bem na rodada em que assumiu, senão fica sem selo até cantar bem). */
 function updateRanking(room, entry) {
   if (!room.ranking) room.ranking = {};
   if (entry.score == null) return room.ranking;
   const key = entry.byId || entry.by;
+  const leaderBefore = rankingList(room)[0] || null;
   const cur = room.ranking[key] || { byId: key, name: entry.by, total: 0, songs: 0, best: 0 };
   cur.name = entry.by; cur.total += entry.score; cur.songs++; cur.best = Math.max(cur.best, entry.score);
   room.ranking[key] = cur;
+  const leaderAfter = rankingList(room)[0] || null;
+  const sangWell = entry.score >= 65;
+  if (leaderAfter && leaderAfter.byId === key) {
+    if (leaderBefore && leaderBefore.byId === key) {
+      const prevMult = (room.champion && room.champion.byId === key) ? room.champion.mult : 0;
+      room.champion = { byId: key, name: entry.by, mult: sangWell ? Math.max(2, prevMult + 2) : 0 };
+    } else {
+      room.champion = { byId: key, name: entry.by, mult: sangWell ? 2 : 0 };
+    }
+  } else if (leaderAfter) {
+    // quem cantou não é o líder: se o líder não mudou, o selo dele fica;
+    // se mudou sem ser quem cantou (não acontece somando pontos), reseta.
+    if (!leaderBefore || leaderBefore.byId !== leaderAfter.byId)
+      room.champion = { byId: leaderAfter.byId, name: leaderAfter.name, mult: 0 };
+    else if (!room.champion || room.champion.byId !== leaderAfter.byId)
+      room.champion = { byId: leaderAfter.byId, name: leaderAfter.name, mult: 0 };
+  }
   return room.ranking;
+}
+function championMult(room) {
+  const leader = rankingList(room)[0];
+  if (!leader || !room.champion || room.champion.byId !== leader.byId) return 0;
+  return room.champion.mult || 0;
 }
 function rankingList(room) {
   return Object.values((room && room.ranking) || {})
@@ -364,7 +475,7 @@ function invidiousHostsFromDiscovery(json) {
   return json.filter(([, info]) => info && info.api && info.cors && info.type === 'https' && info.uri && !(info.monitor && info.monitor.down))
     .map(([, info]) => String(info.uri).replace(/\/$/, ''));
 }
-if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, updateRanking, rankingList, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery };
+if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery };
 
 /* ---------- estado ---------- */
 let mode = null;              // 'stage' | 'client'
@@ -378,11 +489,12 @@ let pin = null, pinHash = null, pinShown = false;
 let songScorer = createSongScorer(); // pontuação da música atual (palco)
 let songDuration = 0;         // duração do vídeo (player), pra presença justa
 let phoneCombo = createComboTracker(); let phoneLastAt = 0;
+let rockMeter = createRockMeter(); let rockLastAt = 0; // medidor GH3 do palco
 let micStream = null, micCtx = null, micTimer = null, prevMidi = null;
 let lastMicAt = 0;
 
 function freshRoom(code) {
-  return { code, people: [], queue: [], current: null, history: [], mic: null, ranking: {} };
+  return { code, people: [], queue: [], current: null, history: [], mic: null, ranking: {}, champion: null };
 }
 async function sha(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
@@ -476,8 +588,9 @@ function render() {
       : myIdx >= 0 ? `Tua vez: faltam ${myIdx + (room.current ? 1 : 0)}` : 'Você ainda não pediu';
     const rank = rankingList(room);
     const myPos = rank.findIndex(r => r.byId === myId);
+    const champM = championMult(room);
     $('client-ranking').innerHTML = rank.length
-      ? rank.map((r, i) => `<li>${i === 0 ? '👑' : (i + 1) + '.'} <span class="who">${esc(r.name)}</span> — <b>${r.total}</b> <span class="small">(${r.songs} música${r.songs > 1 ? 's' : ''} · melhor ${r.best})</span>${r.byId === myId ? ' <b>(você)</b>' : ''}</li>`).join('')
+      ? rank.map((r, i) => `<li>${i === 0 ? '👑' : (i + 1) + '.'} <span class="who">${esc(r.name)}</span>${i === 0 && champM >= 2 ? ` <b class="champ-mult">${champM}X</b>` : ''} — <b>${r.total}</b> <span class="small">(${r.songs} música${r.songs > 1 ? 's' : ''} · melhor ${r.best})</span>${r.byId === myId ? ' <b>(você)</b>' : ''}</li>`).join('')
       : '<li class="small">Ninguém pontuou ainda. Canta uma pra abrir o placar!</li>';
     $('client-rank-pos').textContent = myPos >= 0 ? `🏆 Você está em ${myPos + 1}º no ranking da noite (${rank[myPos].total} pontos)` : '';
   }
@@ -485,15 +598,16 @@ function render() {
 function rankingHtml() {
   const rank = rankingList(room);
   if (!rank.length) return '<p class="small">Ninguém pontuou ainda.</p>';
+  const champM = championMult(room);
   return '<ol class="ranking-list">' + rank.map((r, i) =>
-    `<li class="${i === 0 ? 'leader' : ''}"><span>${i === 0 ? '👑' : (i + 1) + 'º'}</span> <b>${esc(r.name)}</b> <span class="rank-total">${r.total}</span> <span class="small">${r.songs} música${r.songs > 1 ? 's' : ''} · melhor ${r.best}</span></li>`).join('') + '</ol>';
+    `<li class="${i === 0 ? 'leader' : ''}"><span>${i === 0 ? '👑' : (i + 1) + 'º'}</span> <b>${esc(r.name)}</b>${i === 0 && champM >= 2 ? ` <b class="champ-mult">${champM}X</b>` : ''} <span class="rank-total">${r.total}</span> <span class="small">${r.songs} música${r.songs > 1 ? 's' : ''} · melhor ${r.best}</span></li>`).join('') + '</ol>';
 }
 function renderRanking() { const el = $('ranking'); if (el) el.innerHTML = rankingHtml(); }
 let rankingTimer = null;
 function showRankingOverlay() {
   const el = $('ranking-overlay'); if (!el || !rankingList(room).length) return;
   clearTimeout(rankingTimer);
-  el.innerHTML = `<div class="ranking-card"><h2>🏆 Ranking da noite</h2>${rankingHtml()}<p class="small">Afinação até 70 · presença até 30 · combo premia constância</p></div>`;
+  el.innerHTML = `<div class="ranking-card"><h2>🏆 Ranking da noite</h2>${rankingHtml()}<p class="small">Afinação até 70 · presença até 30 (janelas de 15s, silêncio curto perdoado) · combo premia constância · 👑 2X/4X/6X é o selo do campeão que segue em 1º cantando bem (prestígio, não mexe nos pontos)</p></div>`;
   el.className = 'ranking-overlay';
   rankingTimer = setTimeout(hideRankingOverlay, 6000);
 }
@@ -502,12 +616,23 @@ function hideRankingOverlay() {
   const el = $('ranking-overlay'); if (el) { el.className = 'hidden'; el.innerHTML = ''; }
 }
 function setScore(score, note, combo) {
-  const el = $('score'), label = $('score-label');
-  if (score == null) { el.textContent = '--'; el.className = 'score cyan-t'; label.textContent = combo > 1 ? `🔥 combo x${combo} — canta pra manter!` : 'contador de afinação'; return; }
-  el.textContent = score;
-  el.className = 'score ' + ({ cyan: 'cyan-t', green: 'green', yellow: 'yellow', red: 'red' })[scoreColor(score)];
-  label.textContent = (note ? 'nota ' + note + ' · ' : '') + scoreVerdict(score) + (combo > 1 ? ` · 🔥 combo x${combo}` : '');
+  // Medidor estilo GH3: sem número ao vivo, só a agulha nas zonas
+  // vermelho/amarelo/verde. Ciano só acende a peça toda após 30s contínuos
+  // no verde (ver createRockMeter). O número aparece no círculo final.
+  const now = Date.now();
+  const dt = rockLastAt ? Math.min(1, (now - rockLastAt) / 1000) : 0;
+  rockLastAt = now;
+  const m = rockMeter.push(typeof score === 'number' ? score : null, dt);
+  const meter = $('rock-meter'), needle = $('rock-needle'), label = $('score-label');
+  if (meter) meter.className = 'rock-meter zone-' + m.zone + (m.cyan ? ' cyan-lit' : '');
+  if (needle) needle.setAttribute('transform', `rotate(${m.angle.toFixed(1)} 100 92)`);
+  if (!label) return;
+  if (score == null) { label.textContent = combo > 1 ? `🔥 combo x${combo} — canta pra manter!` : 'medidor de afinação'; return; }
+  label.textContent = (note ? 'nota ' + note + ' · ' : '') + scoreVerdict(score)
+    + (m.cyan ? ' · 💎 30s no verde!' : '')
+    + (combo > 1 ? ` · 🔥 combo x${combo}` : '');
 }
+function resetRockMeter() { rockMeter = createRockMeter(); rockLastAt = 0; setScore(null); }
 function drawScope(wave, score) {
   const cv = $('scope'), ctx = cv.getContext('2d');
   ctx.clearRect(0, 0, cv.width, cv.height);
@@ -745,7 +870,7 @@ function callNext() {
   if (!room.queue.length || room.current) return;
   hideFinalScore(); hideRankingOverlay();
   room.current = room.queue.shift(); songScorer = createSongScorer(); songScorer.start(Date.now()); songDuration = 0; prevMidi = null;
-  setScore(null); drawScope(null);
+  resetRockMeter(); drawScope(null);
   playCurrent(); broadcast();
 }
 /* reason: 'ended' = vídeo acabou sozinho; 'gave-up' = botão Encerrar antes

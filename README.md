@@ -5,10 +5,13 @@ microfone liberado pelo navegador.
 
 - **Palco (TV/PC):** o vídeo do YouTube ocupa a tela toda e a interface fica
   **sobreposta** a ele: código da sala e botões em faixa translúcida no topo,
-  **osciloscópio e contador de afinação na parte inferior**, em **quatro
-  cores**: **vermelho** péssimo (abaixo de 40), **amarelo** regular (40–64),
-  **verde** bom (65–84) e **azul ciano** excelente (85 ou mais) — com nota
-  final de 0 a 100. Quando o **vídeo do YouTube acaba**, o app detecta o fim
+  **osciloscópio e medidor estilo Guitar Hero 3 na parte inferior**: uma
+  bússola com agulha que oscila conforme a afinação ao vivo, em três zonas —
+  **vermelho** (abaixo de 40), **amarelo** (40–64) e **verde** (65 ou mais).
+  A peça inteira só **acende azul ciano depois de 30 segundos contínuos no
+  verde**; sair do verde ou calar apaga o ciano e zera a contagem. Ao vivo
+  não há número ao lado do osciloscópio — o número aparece na nota final
+  de 0 a 100, em quatro cores (vermelho/amarelo/verde/ciano). Quando o **vídeo do YouTube acaba**, o app detecta o fim
   e encerra sozinho exibindo a nota num **círculo grande no centro da tela**,
   na cor do desempenho; se alguém apertar **Encerrar** antes da hora, a nota
   aparece do mesmo jeito, mas com a zoação **"aah, você desistiu"** 😅. O
@@ -20,17 +23,26 @@ microfone liberado pelo navegador.
 - **Pontuação justa (mesma régua pra todos):** nota da música de 0 a 100 =
   **afinação até 70 + presença até 30**, com a decomposição mostrada no
   círculo final. Afinação usa curva calibrada (instante excelente vale quase
-  tudo, desafino leve perde pouco, grande perde muito); presença é a fração
-  do tempo cantável em que houve voz — silêncio perde, os 10 primeiros
-  segundos de introdução não contam contra, e desistir no meio de um vídeo
-  longo perde presença. **Combo:** 5 segundos seguidos no verde/ciano sobem
+  tudo, desafino leve perde pouco, grande perde muito); **presença é por
+  janelas + perdão de silêncio**, porque nem toda música tem voz o tempo
+  todo: o tempo cantável (depois dos 10s de introdução) é dividido em
+  **janelas de 15 segundos** e cantar pelo menos ~2s numa janela faz ela
+  valer inteira; **silêncio entre trechos cantados tem os primeiros 20s
+  perdoados** (respiro, solo e ponte não punem), só buracão maior que 20s
+  seguidos perde. Silêncio no fim não é perdoado: sumir ou desistir no meio
+  de um vídeo longo perde presença de verdade. **Combo:** 5 segundos seguidos no verde/ciano sobem
   o multiplicador (x2, x3, x4), visível no palco e no celular; vermelho
   sustentado ou silêncio quebra. O combo vira bônus de até **+7 pontos
   dentro da afinação** (nunca passa de 70). Sem amostras de microfone, sem
   nota.
 - **Ranking da noite 🏆:** cada pessoa acumula as notas pela identidade
   persistente; o palco mostra o placar entre as músicas (e no painel), com
-  coroa 👑 pro líder, e cada cliente vê sua posição no celular.
+  coroa 👑 pro líder, e cada cliente vê sua posição no celular. O líder
+  exibe o **multiplicador do campeão: 2X, 4X, 6X…** — cada rodada (música
+  pontuada) em que ele segue em primeiro **e canta bem** (nota 65 ou mais)
+  sobe +2X; virar líder cantando bem já nasce 2X; cantar mal ou perder a
+  liderança reseta o selo. É **prestígio/sequência: não mexe nos pontos**,
+  pra não quebrar a justiça da pontuação.
 - **Sala com cadastro:** criar o palco gera **código da sala + PIN**. Com
   código + PIN, qualquer aparelho retoma o mesmo palco (mesma fila).
 - **Clientes (até 10):** entram pelo celular só com o código, buscam a música

@@ -73,12 +73,29 @@ body.stage-mode .wrap{max-width:none;padding:0}
 .stage-bottom .meter{margin-top:4px;grid-template-columns:minmax(0,1fr) 190px}
 .stage-bottom canvas#scope{height:clamp(70px,15vh,130px);background:rgba(5,2,12,.72);backdrop-filter:blur(3px)}
 .stage-bottom .score{font-size:clamp(2.6rem,7vh,4.6rem)}
+/* rock meter estilo GH3: bússola com agulha, zonas vermelho/amarelo/verde;
+   a peça toda acende ciano após 30s contínuos no verde */
+.rock-meter{width:min(230px,38vw);margin:0 auto;filter:drop-shadow(0 0 10px rgba(168,85,247,.45));transition:filter .4s ease}
+.rock-meter svg{width:100%;height:auto;display:block;overflow:visible}
+.rock-meter .arc{fill:none;stroke-width:17;stroke-linecap:butt;opacity:.92}
+.rock-meter .arc-red{stroke:var(--red)}.rock-meter .arc-yellow{stroke:var(--yellow)}.rock-meter .arc-green{stroke:var(--green)}
+.rock-meter .face{fill:rgba(13,5,24,.88);stroke:var(--line);stroke-width:2}
+.rock-meter .needle{stroke:#fff;stroke-width:4;stroke-linecap:round;filter:drop-shadow(0 0 5px #fff)}
+.rock-meter .hub{fill:var(--panel2);stroke:var(--neon);stroke-width:3}
+.rock-meter.zone-red .arc-red{opacity:1;filter:drop-shadow(0 0 9px var(--red))}
+.rock-meter.zone-yellow .arc-yellow{opacity:1;filter:drop-shadow(0 0 9px var(--yellow))}
+.rock-meter.zone-green .arc-green{opacity:1;filter:drop-shadow(0 0 9px var(--green))}
+.rock-meter.cyan-lit{filter:drop-shadow(0 0 26px var(--cyan))}
+.rock-meter.cyan-lit .arc{stroke:var(--cyan);filter:drop-shadow(0 0 12px var(--cyan))}
+.rock-meter.cyan-lit .face{stroke:var(--cyan)}
+.rock-meter.cyan-lit .hub{stroke:var(--cyan);fill:#083344}
+.champ-mult{color:var(--yellow);text-shadow:0 0 14px #facc1599;font-size:1.15em;letter-spacing:.04em}
 #stage-msg{position:absolute;top:96px;left:50%;transform:translateX(-50%);z-index:6;width:min(680px,92vw)}
 .stage-drawer{position:absolute;top:0;right:0;bottom:0;z-index:7;width:min(430px,94vw);overflow-y:auto;padding:86px 16px 190px;background:rgba(13,5,24,.93);border-left:2px solid var(--neon);backdrop-filter:blur(8px);transform:translateX(105%);transition:transform .25s ease}
 .stage-drawer.open{transform:none}
 .stage-drawer .panel{background:rgba(30,11,56,.82)}
 .drawer-close{position:sticky;top:0;z-index:1;display:block;width:100%;margin-bottom:14px;padding:12px 16px;border-radius:14px;font-size:1.05rem}
-@media(max-width:700px){.stage-bottom .meter{grid-template-columns:minmax(0,1fr) 110px}.stage-bottom .score{font-size:2.4rem}.stage-top{padding:10px 12px}.stage-bottom{padding:26px 12px 10px}.stage-actions button{padding:8px 10px;font-size:.9rem}}
+@media(max-width:700px){.stage-bottom .meter{grid-template-columns:minmax(0,1fr) 150px}.stage-bottom .score{font-size:2.4rem}.stage-top{padding:10px 12px}.stage-bottom{padding:26px 12px 10px}.stage-actions button{padding:8px 10px;font-size:.9rem}}
 .video-box{position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:20px;overflow:hidden;border:2px solid var(--neon);box-shadow:0 0 40px #a855f755}
 .video-box iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
 .video-empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;color:var(--muted);font-size:1.3rem}
@@ -110,7 +127,7 @@ canvas#scope{width:100%;height:150px;background:#05020c;border:2px solid var(--l
 <!-- TELA INICIAL -->
 <section id="home">
   <h1>Karaokê <span class="pink">Palco</span> e <span class="cyan">Sala</span> 🎤</h1>
-  <p class="sub">O palco toca na TV ou no PC. A galera entra pelo celular com o código da sala, pede a música e canta — o contador mostra a afinação em quatro cores: <b style="color:var(--red)">vermelho</b> péssimo, <b style="color:var(--yellow)">amarelo</b> regular, <b style="color:var(--green)">verde</b> bom, <b style="color:var(--cyan)">ciano</b> excelente.</p>
+  <p class="sub">O palco toca na TV ou no PC. A galera entra pelo celular com o código da sala, pede a música e canta — o medidor estilo Guitar Hero mostra a afinação ao vivo: agulha no <b style="color:var(--red)">vermelho</b>, <b style="color:var(--yellow)">amarelo</b> ou <b style="color:var(--green)">verde</b> — e a peça toda acende <b style="color:var(--cyan)">ciano</b> depois de 30 segundos seguidos no verde.</p>
   <div id="home-msg"></div>
   <div id="resume-box"></div>
   <div class="cards">
@@ -173,7 +190,7 @@ canvas#scope{width:100%;height:150px;background:#05020c;border:2px solid var(--l
     <div class="panel" id="drawer-queue"><h3>Fila da festa</h3><ul class="queue" id="queue"></ul><p class="small" id="queue-empty">Ninguém pediu ainda. Quem vai ser o primeiro?</p></div>
     <div class="panel"><h3>Na sala</h3><ul class="queue" id="people"></ul></div>
     <div class="panel"><h3>🏆 Ranking da noite</h3><div id="ranking"></div>
-      <p class="small">Nota justa, mesma régua pra todos: <b>afinação até 70</b> + <b>presença até 30</b> (cantar a música toda conta; silêncio perde). Combo: 5s no verde/ciano sobe o multiplicador (x2, x3, x4) e vira bônus de até +7 dentro da afinação; vermelho sustentado ou silêncio quebra.</p></div>
+      <p class="small">Nota justa, mesma régua pra todos: <b>afinação até 70</b> + <b>presença até 30</b>. Presença é por janelas de 15s: cantou um pouco em cada janela, ela vale inteira; silêncio curto entre trechos cantados é perdoado (primeiros 20s), só buracão maior que isso — ou sumir/desistir — perde. Combo: 5s no verde/ciano sobe o multiplicador (x2, x3, x4) e vira bônus de até +7 dentro da afinação; vermelho sustentado ou silêncio quebra. O selo 👑 <b>2X, 4X, 6X…</b> é do campeão: cada rodada em que o líder segue em 1º cantando bem (nota 65+) sobe +2X; cantar mal ou perder a liderança reseta. É prestígio — não mexe nos pontos.</p></div>
     <div class="panel"><h3>Últimas notas</h3><ul class="queue" id="history"></ul></div>
   </aside>
 
@@ -189,7 +206,16 @@ canvas#scope{width:100%;height:150px;background:#05020c;border:2px solid var(--l
     </div>
     <div class="meter">
       <canvas id="scope" width="1100" height="150"></canvas>
-      <div><div class="score cyan-t" id="score">--</div><div class="score-label" id="score-label">contador de afinação</div></div>
+      <div><div class="rock-meter zone-red" id="rock-meter" role="img" aria-label="Medidor de afinação: vermelho, amarelo e verde; acende ciano após 30 segundos no verde">
+        <svg viewBox="0 0 200 112" aria-hidden="true">
+          <path class="face" d="M 14 92 A 86 86 0 0 1 186 92 L 186 100 L 14 100 Z"></path>
+          <path class="arc arc-red" d="M 36.1 47.3 A 78 78 0 0 1 75.9 17.8"></path>
+          <path class="arc arc-yellow" d="M 75.9 17.8 A 78 78 0 0 1 124.1 17.8"></path>
+          <path class="arc arc-green" d="M 124.1 17.8 A 78 78 0 0 1 163.9 47.3"></path>
+          <line class="needle" id="rock-needle" x1="100" y1="92" x2="100" y2="26" transform="rotate(-55 100 92)"></line>
+          <circle class="hub" cx="100" cy="92" r="10"></circle>
+        </svg>
+      </div><div class="score-label" id="score-label">medidor de afinação</div></div>
     </div>
   </div>
 </section>
@@ -219,7 +245,7 @@ canvas#scope{width:100%;height:150px;background:#05020c;border:2px solid var(--l
   </div>
   <div class="panel"><h3>Fila da festa</h3><ul class="queue" id="client-queue"></ul></div>
   <div class="panel"><h3>🏆 Ranking da noite</h3><ul class="queue" id="client-ranking"></ul>
-    <p class="small">Nota: afinação até 70 + presença até 30. Combo x2–x4 premia constância (bônus de até +7 na afinação).</p></div>
+    <p class="small">Nota: afinação até 70 + presença até 30 (janelas de 15s; silêncio curto perdoado, buracão e desistência perdem). Combo x2–x4 premia constância (bônus de até +7 na afinação). 👑 2X/4X/6X é o selo do campeão em sequência — prestígio, sem mexer nos pontos.</p></div>
   <p><button class="secondary" id="btn-leave-client">Sair da festa</button></p>
 </section>
 
