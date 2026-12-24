@@ -71,12 +71,54 @@ function finalScore(samples) {
   const core = sorted.slice(trim, sorted.length - trim || undefined);
   return Math.round(core.reduce((a, b) => a + b, 0) / core.length);
 }
-if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, freqToNote, frameScore, scoreColor, finalScore, peerIdFor };
+/* Identidade/reconexão: a pessoa é o clientId persistente, não a conexão.
+   Voltar com o mesmo clientId substitui a conexão antiga sem duplicar. */
+function upsertIdentity(room, person) {
+  const key = person.clientId || person.id;
+  const idx = room.people.findIndex(x => (x.clientId || x.id) === key || (person.stage && x.stage));
+  const entry = { ...person, clientId: key, connected: person.connected !== false, lastSeen: person.lastSeen ?? Date.now() };
+  if (idx >= 0) { const old = room.people[idx]; room.people[idx] = { ...old, ...entry }; return { person: room.people[idx], replacedConnId: old.id !== entry.id ? old.id : null, isNew: false }; }
+  room.people.push(entry); return { person: entry, replacedConnId: null, isNew: true };
+}
+function markOffline(room, connId, now = Date.now()) {
+  const person = room.people.find(x => x.id === connId && !x.stage);
+  if (person) { person.connected = false; person.lastSeen = now; }
+  return person || null;
+}
+function purgeGhosts(room, now = Date.now(), graceMs = 120000) {
+  const before = room.people.length;
+  room.people = room.people.filter(x => x.stage || x.connected !== false || now - (x.lastSeen || 0) < graceMs);
+  return before - room.people.length;
+}
+/* Busca: normalização dos formatos Piped/Invidious/serverless. */
+function normalizeSearchResults(items, source) {
+  const out = [], seen = new Set();
+  for (const v of items || []) {
+    let videoId = v.videoId || null;
+    if (!videoId && v.url) videoId = parseYouTubeId('https://www.youtube.com' + (String(v.url).startsWith('/') ? v.url : '/' + v.url));
+    if (!videoId || seen.has(videoId)) continue;
+    seen.add(videoId);
+    out.push({ videoId, title: v.title || 'Vídeo', channel: v.channel || v.author || v.uploaderName || '',
+      thumb: v.thumb || v.thumbnail || ('https://i.ytimg.com/vi/' + videoId + '/mqdefault.jpg'), source });
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+function parsePipedResults(json) { return normalizeSearchResults(json && json.items, 'piped'); }
+function parseInvidiousResults(json) { return normalizeSearchResults(Array.isArray(json) ? json.filter(v => v.type === 'video' || v.videoId) : [], 'invidious'); }
+function invidiousHostsFromDiscovery(json) {
+  if (!Array.isArray(json)) return [];
+  return json.filter(([, info]) => info && info.api && info.cors && info.type === 'https' && info.uri && !(info.monitor && info.monitor.down))
+    .map(([, info]) => String(info.uri).replace(/\/$/, ''));
+}
+if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, freqToNote, frameScore, scoreColor, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery };
 
 /* ---------- estado ---------- */
 let mode = null;              // 'stage' | 'client'
 let peer = null, stageConn = null;
 let myName = 'Palco';
+let myId = null;               // identidade persistente deste navegador
+let sweepTimer = null, pingTimer = null;
 let room = null;              // estado autoritativo no palco; espelho no cliente
 let conns = new Map();        // palco: peerId -> conn
 let pin = null, pinHash = null, pinShown = false;
@@ -91,8 +133,27 @@ async function sha(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
+const LS_IDENTITY = 'karaoke.identity.v1', LS_SESSION = 'karaoke.session.v1', LS_SEARCH_SRC = 'karaoke.searchSource.v1';
+function loadIdentity() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(LS_IDENTITY) || 'null');
+    if (saved && saved.id) return saved;
+  } catch (e) {}
+  const id = (crypto.randomUUID ? crypto.randomUUID() : 'u-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10));
+  const identity = { id, name: '' };
+  try { localStorage.setItem(LS_IDENTITY, JSON.stringify(identity)); } catch (e) {}
+  return identity;
+}
+function saveIdentityName(name) {
+  const identity = loadIdentity(); identity.name = name;
+  try { localStorage.setItem(LS_IDENTITY, JSON.stringify(identity)); } catch (e) {}
+  return identity;
+}
+function saveSession(session) { try { localStorage.setItem(LS_SESSION, JSON.stringify({ ...session, savedAt: Date.now() })); } catch (e) {} }
+function loadSession() { try { return JSON.parse(localStorage.getItem(LS_SESSION) || 'null'); } catch (e) { return null; } }
+function clearSession() { try { localStorage.removeItem(LS_SESSION); } catch (e) {} }
 function msg(el, text, ok) { $(el).innerHTML = text ? `<div class="notice${ok ? ' ok' : ''}">${text}</div>` : ''; }
-function show(id) { for (const s of ['home','stage','client']) $(s).classList.toggle('hidden', s !== id); }
+function show(id) { for (const s of ['home','stage','client']) $(s).classList.toggle('hidden', s !== id); document.body.classList.toggle('stage-mode', id === 'stage'); if (id === 'home') renderResume(); }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 /* ---------- render ---------- */
@@ -109,7 +170,7 @@ function render() {
     $('queue').innerHTML = queueHtml(room.queue);
     $('queue-count').textContent = room.queue.length;
     $('queue-empty').style.display = room.queue.length ? 'none' : '';
-    $('people').innerHTML = room.people.map(p => `<li>${p.stage ? '🎬' : '🙋'} ${esc(p.name)}</li>`).join('');
+    $('people').innerHTML = room.people.map(p => `<li>${p.stage ? '🎬' : '🙋'} ${esc(p.name)}${p.connected === false ? ' <span class="small">(reconectando…)</span>' : ''}</li>`).join('');
     $('history').innerHTML = room.history.slice(-8).reverse().map(h =>
       `<li><span class="who">${esc(h.by)}</span> — ${esc(h.title)}<br><b>${h.score == null ? 'sem nota' : h.score + ' / 100'}</b></li>`).join('') || '<li class="small">Nenhuma nota ainda.</li>';
     $('now-singing').textContent = room.current ? `🎤 ${room.current.by} — ${room.current.title}` : 'Palco livre';
@@ -123,8 +184,8 @@ function render() {
     $('client-now').textContent = room.current ? `🎤 Cantando agora: ${room.current.by} — ${room.current.title}` : 'Palco livre — pede uma música!';
     $('client-next').textContent = room.queue[0] ? `Próximo: ${room.queue[0].by} — ${room.queue[0].title}` : '';
     $('client-queue').innerHTML = queueHtml(room.queue) || '<li class="small">Fila vazia.</li>';
-    const myIdx = room.queue.findIndex(it => it.by === myName);
-    $('client-turn').textContent = room.current && room.current.by === myName ? '🎤 É a tua vez!'
+    const myIdx = room.queue.findIndex(it => it.byId ? it.byId === myId : it.by === myName);
+    $('client-turn').textContent = room.current && (room.current.byId ? room.current.byId === myId : room.current.by === myName) ? '🎤 É a tua vez!'
       : myIdx >= 0 ? `Tua vez: faltam ${myIdx + (room.current ? 1 : 0)}` : 'Você ainda não pediu';
   }
 }
@@ -157,10 +218,13 @@ function broadcast() {
   for (const c of conns.values()) if (c.open) c.send(state);
   render();
 }
-function upsertPerson(id, name, stage) {
-  const p = room.people.find(p => p.id === id);
-  if (p) { p.name = name; p.stage = !!stage; }
-  else room.people.push({ id, name, stage: !!stage });
+function upsertPerson(id, name, stage, clientId) {
+  const result = upsertIdentity(room, { id, name, stage: !!stage, clientId: clientId || (stage ? 'stage:' + room.code : id) });
+  if (result.replacedConnId && conns.has(result.replacedConnId)) {
+    const old = conns.get(result.replacedConnId); conns.delete(result.replacedConnId);
+    try { old.close(); } catch (e) {}
+  }
+  return result;
 }
 function startStage(code, roomPin, takeover) {
   mode = 'stage'; pin = roomPin;
@@ -169,6 +233,9 @@ function startStage(code, roomPin, takeover) {
   peer.on('open', async () => {
     pinHash = await sha(code + ':' + pin);
     upsertPerson(peer.id, 'Palco', true);
+    saveSession({ mode: 'stage', code, pin });
+    if (sweepTimer) clearInterval(sweepTimer);
+    sweepTimer = setInterval(() => { if (mode === 'stage' && room && purgeGhosts(room)) broadcast(); }, 15000);
     show('stage'); render();
     msg('stage-msg', takeover ? 'Palco retomado nesta tela. 🎬' : `Sala criada! Código <b>${code}</b> e PIN <b>${pin}</b> — guarda o PIN pra retomar o palco em outro aparelho.`, true);
   });
@@ -183,22 +250,31 @@ function startStage(code, roomPin, takeover) {
     conn.on('open', () => conns.set(conn.peer, conn));
     conn.on('data', data => handleStageData(conn, data));
     conn.on('close', () => {
-      conns.delete(conn.peer);
-      room.people = room.people.filter(p => p.id !== conn.peer);
-      broadcast();
+      if (conns.get(conn.peer) === conn) conns.delete(conn.peer);
+      // Não apaga a pessoa: ela fica "reconectando" por até 2 min e, ao voltar
+      // com a mesma identidade, retoma o lugar e os pedidos sem duplicar.
+      if (room) { markOffline(room, conn.peer); broadcast(); }
     });
   });
 }
 async function handleStageData(conn, data) {
   if (!data || !data.type) return;
   if (data.type === 'join') {
-    if (room.people.filter(p => !p.stage).length >= MAX_PEOPLE - 1 && !room.people.find(p => p.id === conn.peer)) {
+    const clientId = String(data.clientId || conn.peer).slice(0, 80);
+    const known = room.people.some(p => (p.clientId || p.id) === clientId);
+    if (!known && room.people.filter(p => !p.stage).length >= MAX_PEOPLE - 1) {
       conn.send({ type: 'full' }); return;
     }
-    upsertPerson(conn.peer, String(data.name || 'Convidado').slice(0, 24), false);
+    const { isNew } = upsertPerson(conn.peer, String(data.name || 'Convidado').slice(0, 24), false, clientId);
+    conn.send({ type: 'joined', clientId, returning: !isNew });
     broadcast();
+  } else if (data.type === 'ping') {
+    const person = room.people.find(p => p.id === conn.peer);
+    if (person) { person.connected = true; person.lastSeen = Date.now(); }
   } else if (data.type === 'request') {
-    room.queue.push({ by: data.by, title: data.title, videoId: data.videoId });
+    const person = room.people.find(p => p.id === conn.peer);
+    room.queue.push({ by: person ? person.name : String(data.by || 'Convidado').slice(0, 24),
+      byId: person ? (person.clientId || person.id) : data.byId, title: data.title, videoId: data.videoId });
     broadcast();
   } else if (data.type === 'mic') {
     lastMicAt = Date.now();
@@ -247,6 +323,8 @@ function tryTakeover(code, roomPin) {
 /* ---------- cliente ---------- */
 function startClient(code, name) {
   mode = 'client'; myName = name;
+  myId = saveIdentityName(name).id;
+  saveSession({ mode: 'client', code, name });
   room = freshRoom(code);
   peer = new Peer({ debug: 0 });
   peer.on('open', () => connectToStage(code, name));
@@ -259,11 +337,14 @@ function connectToStage(code, name) {
   stageConn.on('open', () => {
     opened = true; clearTimeout(timer);
     show('client');
-    stageConn.send({ type: 'join', name });
+    stageConn.send({ type: 'join', name, clientId: myId });
+    if (pingTimer) clearInterval(pingTimer);
+    pingTimer = setInterval(() => sendToStage({ type: 'ping', clientId: myId }), 10000);
     msg('client-msg', `Você entrou na festa <b>${code}</b>! 🎉`, true);
   });
   stageConn.on('data', data => {
     if (data.type === 'state') { room = data.room; render(); }
+    else if (data.type === 'joined') msg('client-msg', data.returning ? 'Você voltou pra festa — mesmo lugar, sem duplicar. 🎉' : `Você entrou na festa <b>${code}</b>! 🎉`, true);
     else if (data.type === 'full') msg('client-msg', 'A sala já está cheia (10 pessoas). Espera alguém sair.');
   });
   stageConn.on('close', () => {
@@ -276,8 +357,8 @@ function sendToStage(data) { if (stageConn && stageConn.open) stageConn.send(dat
 
 /* ---------- fila / player (palco) ---------- */
 function requestSong(song) {
-  if (mode === 'stage') { room.queue.push({ by: 'Palco', ...song }); broadcast(); }
-  else { sendToStage({ type: 'request', by: myName, ...song }); msg('client-msg', `Pedido enviado: <b>${esc(song.title)}</b> 🎵`, true); }
+  if (mode === 'stage') { room.queue.push({ by: 'Palco', byId: 'stage:' + room.code, ...song }); broadcast(); }
+  else { sendToStage({ type: 'request', by: myName, byId: myId, ...song }); msg('client-msg', `Pedido enviado: <b>${esc(song.title)}</b> 🎵`, true); }
 }
 function playCurrent() {
   const box = $('video-box');
@@ -307,26 +388,81 @@ function finishCurrent(withScore) {
   setScore(score); playCurrent(); broadcast();
 }
 
-/* ---------- busca no YouTube ---------- */
+/* ---------- busca no YouTube (sem precisar caçar link) ----------
+   Caminho principal é buscar aqui dentro. Sem chave de API e sem backend
+   (GitHub Pages), a busca corre em paralelo por instâncias públicas do
+   Piped e do Invidious (descobertas ao vivo, só as com API+CORS), com
+   timeout curto em cada tentativa; a primeira que responder vence e fica
+   lembrada pra próxima busca. Na Vercel, a função /api/search entra na
+   corrida também. Colar link é só a alternativa discreta. */
+const PIPED_HOSTS = [
+  'https://pipedapi.kavin.rocks', 'https://pipedapi.leptons.xyz',
+  'https://pipedapi-libre.kavin.rocks', 'https://piped-api.privacy.com.de',
+  'https://api.piped.yt', 'https://pipedapi.adminforge.de',
+  'https://pipedapi.drgns.space', 'https://api.piped.private.coffee',
+  'https://pipedapi.darkness.services', 'https://pipedapi.orangenet.cc'
+];
+const INVIDIOUS_STATIC = ['https://yt.chocolatemoo53.com'];
+function fetchTimeout(url, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  return fetch(url, { signal: ctrl.signal }).finally(() => clearTimeout(timer));
+}
+async function searchViaPiped(host, q) {
+  const r = await fetchTimeout(`${host}/search?q=${encodeURIComponent(q)}&filter=videos`, 6000);
+  if (!r.ok) throw new Error(host + ' ' + r.status);
+  const results = parsePipedResults(await r.json());
+  if (!results.length) throw new Error(host + ' vazio');
+  return { results, source: host };
+}
+async function searchViaInvidious(host, q) {
+  const r = await fetchTimeout(`${host}/api/v1/search?q=${encodeURIComponent(q)}&type=video`, 6000);
+  if (!r.ok) throw new Error(host + ' ' + r.status);
+  const results = parseInvidiousResults(await r.json());
+  if (!results.length) throw new Error(host + ' vazio');
+  return { results, source: host };
+}
+async function searchViaServerless(q) {
+  // Só onde a função existe: no GitHub Pages ela não roda, nem tenta.
+  if (/\.github\.io$/.test(location.hostname)) throw new Error('sem função no Pages');
+  const r = await fetchTimeout('/api/search?q=' + encodeURIComponent(q), 6000);
+  if (!r.ok) throw new Error('api/search ' + r.status);
+  const results = normalizeSearchResults((await r.json()).results, 'serverless');
+  if (!results.length) throw new Error('api/search vazio');
+  return { results, source: '/api/search' };
+}
+let invidiousHostsCache = null;
+async function discoverInvidiousHosts() {
+  if (invidiousHostsCache) return invidiousHostsCache;
+  try {
+    const r = await fetchTimeout('https://api.invidious.io/instances.json?sort_by=health', 5000);
+    if (r.ok) invidiousHostsCache = invidiousHostsFromDiscovery(await r.json());
+  } catch (e) { /* usa a lista fixa */ }
+  if (!invidiousHostsCache || !invidiousHostsCache.length) invidiousHostsCache = INVIDIOUS_STATIC;
+  return invidiousHostsCache;
+}
+async function raceSearch(attempts) {
+  // Primeira resposta boa vence; as outras são abandonadas.
+  return Promise.any(attempts);
+}
 async function searchYouTube(query) {
   const q = query + ' karaokê';
-  // 1) função serverless (Vercel): /api/search
-  try {
-    const r = await fetch('/api/search?q=' + encodeURIComponent(q));
-    if (r.ok) { const j = await r.json(); if (j.results && j.results.length) return j.results; }
-  } catch (e) { /* hospedagem estática sem função: cai pra reserva */ }
-  // 2) reserva client-side: instâncias públicas do Invidious (podem falhar)
-  for (const host of ['https://inv.nadeko.net', 'https://invidious.nerdvpn.de', 'https://iv.melmac.space']) {
+  const remembered = (() => { try { return localStorage.getItem(LS_SEARCH_SRC); } catch (e) { return null; } })();
+  const invidious = await discoverInvidiousHosts();
+  const attemptsFor = hosts => hosts.map(h => PIPED_HOSTS.includes(h) ? searchViaPiped(h, q) : searchViaInvidious(h, q));
+  const rounds = [];
+  if (remembered && remembered !== '/api/search') rounds.push(attemptsFor([remembered]));
+  rounds.push([searchViaServerless(q),
+    ...attemptsFor(PIPED_HOSTS.slice(0, 5)),
+    ...attemptsFor(invidious.slice(0, 3))]);
+  rounds.push(attemptsFor([...PIPED_HOSTS.slice(5), ...invidious.slice(3)]));
+  for (const round of rounds) {
+    if (!round.length) continue;
     try {
-      const r = await fetch(`${host}/api/v1/search?q=${encodeURIComponent(q)}&type=video`);
-      if (!r.ok) continue;
-      const j = await r.json();
-      const results = j.filter(v => v.videoId).slice(0, 12).map(v => ({
-        videoId: v.videoId, title: v.title, channel: v.author || '',
-        thumb: `https://i.ytimg.com/vi/${v.videoId}/mqdefault.jpg`
-      }));
-      if (results.length) return results;
-    } catch (e) { /* tenta a próxima */ }
+      const { results, source } = await raceSearch(round);
+      try { localStorage.setItem(LS_SEARCH_SRC, source); } catch (e) {}
+      return results;
+    } catch (e) { /* próxima rodada */ }
   }
   return null;
 }
@@ -336,7 +472,7 @@ async function doSearch(which) {
   box.innerHTML = '<p class="small">Buscando no YouTube…</p>';
   const results = await searchYouTube(query);
   if (!results) {
-    box.innerHTML = `<div class="notice">A busca não respondeu agora. <a target="_blank" rel="noopener" href="https://www.youtube.com/results?search_query=${encodeURIComponent(query + ' karaokê')}">Abrir a busca no YouTube</a>, copiar o link do vídeo e colar aqui embaixo resolve.</div>`;
+    box.innerHTML = `<div class="notice">A busca não respondeu agora — toca em Buscar de novo daqui a pouquinho. Se continuar, <a target="_blank" rel="noopener" href="https://www.youtube.com/results?search_query=${encodeURIComponent(query + ' karaokê')}">abre a busca no YouTube</a> e cola o link na opção aqui embaixo.</div>`;
     return;
   }
   box.innerHTML = '';
@@ -397,11 +533,34 @@ function stopMic() {
 /* ---------- limpeza / navegação ---------- */
 function cleanup() {
   stopMic();
+  if (sweepTimer) clearInterval(sweepTimer);
+  if (pingTimer) clearInterval(pingTimer);
+  sweepTimer = pingTimer = null;
   for (const c of conns.values()) try { c.close(); } catch (e) {}
   conns.clear();
   if (stageConn) try { stageConn.close(); } catch (e) {}
   if (peer) peer.destroy();
   peer = stageConn = room = pin = pinHash = null; mode = null; samples = [];
+}
+
+function renderResume() {
+  const box = $('resume-box'); if (!box) return;
+  const session = loadSession();
+  const identity = loadIdentity();
+  if (identity.name && !$('in-name').value) $('in-name').value = identity.name;
+  if (!session || !session.code) { box.innerHTML = ''; return; }
+  const label = session.mode === 'stage'
+    ? `🎬 Voltar pro palco da sala <b>${esc(session.code)}</b>`
+    : `🙋 Voltar pra festa <b>${esc(session.code)}</b> como <b>${esc(session.name || identity.name || 'Convidado')}</b>`;
+  box.innerHTML = `<div class="notice ok">${label} — mesmo lugar, sem duplicar.
+    <p class="row"><button id="btn-resume">Voltar pra sala</button>
+    <button class="secondary" id="btn-forget">Esquecer esta sala</button></p></div>`;
+  $('btn-resume').onclick = () => {
+    cleanup();
+    if (session.mode === 'stage') startStage(session.code, session.pin, true);
+    else startClient(session.code, session.name || identity.name || 'Convidado');
+  };
+  $('btn-forget').onclick = () => { clearSession(); renderResume(); };
 }
 
 if (typeof document !== 'undefined') {
@@ -419,8 +578,8 @@ if (typeof document !== 'undefined') {
   };
   $('btn-pin').onclick = () => { pinShown = !pinShown; render(); };
   $('btn-full').onclick = () => document.documentElement.requestFullscreen && document.documentElement.requestFullscreen();
-  $('btn-leave-stage').onclick = () => { cleanup(); show('home'); };
-  $('btn-leave-client').onclick = () => { cleanup(); show('home'); };
+  $('btn-leave-stage').onclick = () => { clearSession(); cleanup(); show('home'); };
+  $('btn-leave-client').onclick = () => { clearSession(); cleanup(); show('home'); };
   $('btn-call').onclick = callNext;
   $('btn-finish').onclick = () => finishCurrent(true);
   $('btn-skip').onclick = () => { if (room.current) finishCurrent(false); else if (room.queue.length) { room.queue.shift(); broadcast(); } };
@@ -443,9 +602,19 @@ if (typeof document !== 'undefined') {
       const el = $('client-score');
       el.textContent = f.score;
       el.className = 'score ' + ({ cyan: 'cyan-t', green: 'green', red: 'red' })[scoreColor(f.score)];
-      sendToStage({ type: 'mic', by: myName, score: f.score, note: f.note, wave });
+      sendToStage({ type: 'mic', by: myName, byId: myId, score: f.score, note: f.note, wave });
     });
     e.target.textContent = on ? '🎙 Desligar microfone do celular' : '🎙 Usar meu celular como microfone';
   };
+  const drawer = $('stage-drawer');
+  const toggleDrawer = targetId => {
+    const opening = !drawer.classList.contains('open') || drawer.dataset.target !== targetId;
+    drawer.classList.toggle('open', opening);
+    drawer.dataset.target = targetId;
+    if (opening) $(targetId).scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+  $('btn-drawer-search').onclick = () => toggleDrawer('drawer-search');
+  $('btn-drawer-queue').onclick = () => toggleDrawer('drawer-queue');
+  renderResume();
   drawScope(null);
 }

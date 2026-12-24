@@ -3,15 +3,25 @@
 Karaokê de festa estilo Guitar Hero de voz, fora do Muse, com link próprio e
 microfone liberado pelo navegador.
 
-- **Palco (TV/PC):** vídeo do YouTube grande, fila de pedidos, quem canta,
-  próximo, quantas pessoas na sala, osciloscópio e contador de afinação que
-  muda de cor — **vermelho** desafinou, **verde** mandando bem, **azul ciano**
-  excepcional — com nota final de 0 a 100.
+- **Palco (TV/PC):** o vídeo do YouTube ocupa a tela toda e a interface fica
+  **sobreposta** a ele: código da sala e botões em faixa translúcida no topo,
+  **osciloscópio e contador de afinação na parte inferior** — **vermelho**
+  desafinou, **verde** mandando bem, **azul ciano** excepcional — com nota
+  final de 0 a 100. Busca, fila, quem está na sala e últimas notas abrem num
+  painel lateral recolhível (botões 🔎 Buscar e 🎵 Fila), sem esconder o vídeo.
 - **Sala com cadastro:** criar o palco gera **código da sala + PIN**. Com
   código + PIN, qualquer aparelho retoma o mesmo palco (mesma fila).
 - **Clientes (até 10):** entram pelo celular só com o código, buscam a música
-  no YouTube dentro do app (a busca já procura a versão karaokê), pedem pra
-  fila e veem a vez deles. Colar o link do vídeo também funciona.
+  no YouTube dentro do app (a busca já procura a versão karaokê — ninguém
+  precisa caçar link; colar link é só uma alternativa discreta), pedem pra
+  fila e veem a vez deles.
+- **Identidade e reconexão:** cada navegador guarda uma identidade própria
+  (ID + nome no `localStorage`). Se a pessoa fechar a aba, recarregar ou cair
+  a conexão, ela volta como **a mesma pessoa** — botão "Voltar pra sala" na
+  tela inicial — retomando o lugar e os pedidos, sem criar participante
+  duplicado. Quem some fica como "reconectando…" por até 2 minutos antes de
+  sair da lista. Vale também pro palco: a sessão (código + PIN) fica lembrada
+  neste navegador pra retomar o mesmo palco.
 - **Celular como microfone:** quem canta liga o microfone do próprio celular;
   ele mede a afinação ali mesmo e manda só os dados pro palco (a voz não é
   transmitida nem gravada). A TV não precisa de microfone. O microfone local
@@ -25,11 +35,25 @@ apresentar os aparelhos; depois disso a conversa é direta entre eles).
 Clientes conectam no palco pelo código da sala. Não há banco de dados: se o
 palco fechar e todo mundo sair, a sala acaba — é festa, não arquivo.
 
-A **busca no YouTube** usa a função serverless `api/search.js` (na Vercel ela
-roda sozinha, sem chave de API). Em hospedagem 100% estática (GitHub Pages,
-Netlify sem função), o app tenta instâncias públicas do Invidious como
-reserva e, se falhar, mostra o botão pra buscar no YouTube e colar o link —
-que sempre funciona.
+A **busca no YouTube** é o caminho principal dentro do app, sem chave de API
+e sem precisar copiar link. Ela corre **em paralelo** por várias rotas, com
+timeout curto em cada uma — a primeira que responder vence e fica lembrada
+pra próxima busca:
+
+- instâncias públicas do **Piped** (várias, em corrida);
+- instâncias do **Invidious** descobertas ao vivo em `api.invidious.io`
+  (só as que declaram API + CORS abertos e estão no ar);
+- na Vercel, a função serverless `api/search.js` entra na corrida também
+  (no GitHub Pages ela não roda e nem é tentada).
+
+Se todas as rotas falharem, o app avisa e oferece abrir a busca no YouTube e
+colar o link na opção discreta — que sempre funciona. Honestidade: Piped e
+Invidious são serviços públicos de terceiros, sem garantia; instâncias caem,
+são limitadas ou bloqueadas pelo YouTube de tempos em tempos. A corrida com
+várias rotas + descoberta ao vivo reduz muito a chance de ficar sem busca,
+mas não é uma API oficial: se um dia todas caírem juntas, o caminho garantido
+continua sendo colar o link (ou hospedar na Vercel, onde a função própria de
+busca entra como mais uma rota).
 
 ## Hospedar na Vercel (recomendado, grátis)
 
@@ -77,9 +101,17 @@ microfone sem HTTPS. O teste completo de microfone é no link hospedado.
   YouTube direto; o microfone ouve voz + acompanhamento do ambiente, e a
   pontuação vem da clareza harmônica e da estabilidade da nota detectada.
   Funciona pra brincadeira do contador de cores, não é medida de conservatório.
-- **Busca sem chave de API** depende da página pública do YouTube (função
-  serverless) ou de instâncias do Invidious (reserva). Se o YouTube mudar o
-  formato ou bloquear, a busca cai pro botão "abrir no YouTube + colar link".
+- **Busca sem chave de API** depende de instâncias públicas do Piped/
+  Invidious (e, na Vercel, da função serverless que lê a página pública do
+  YouTube). São serviços de terceiros sem garantia: podem cair ou ser
+  bloqueados. A busca tenta várias rotas em paralelo e lembra a que
+  funcionou, mas se todas falharem, resta o botão "abrir no YouTube + colar
+  link".
+- **Identidade é por navegador.** A pessoa é reconhecida pelo ID guardado no
+  `localStorage` daquele navegador: trocar de celular/navegador ou limpar os
+  dados do site cria uma identidade nova (a antiga sai da sala depois de
+  ~2 minutos desconectada). O PIN do palco lembrado fica guardado neste
+  navegador — em aparelho compartilhado, usa "Esquecer esta sala" ao sair.
 - **Vídeos com incorporação bloqueada** pelo dono não tocam embutidos; nesse
   caso, escolhe outra versão da música na busca.
 - **Sala vive no palco.** Se o aparelho do palco fechar, os clientes tentam

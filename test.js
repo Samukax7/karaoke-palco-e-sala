@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('assert');
-const { makeCode, makePin, parseYouTubeId, detectPitch, freqToNote, frameScore, scoreColor, finalScore, peerIdFor } = require('./app.js');
+const { makeCode, makePin, parseYouTubeId, detectPitch, freqToNote, frameScore, scoreColor, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery } = require('./app.js');
 
 // código e PIN
 assert.strictEqual(makeCode(() => 0).length, 4);
@@ -42,4 +42,45 @@ assert.strictEqual(scoreColor(30), 'red');
 assert.strictEqual(finalScore([90, 92, 88, 91, 89, 90]), 90);
 assert.strictEqual(finalScore([90, 92]), null, 'poucas amostras = sem nota');
 
-console.log('Todos os testes passaram ✔ (código/PIN, links, detector de altura, pontuação e cores)');
+// identidade / reconexão sem duplicar
+const room = { people: [], queue: [{ by: 'Lukas', byId: 'u-1', title: 'Evidências', videoId: 'x' }] };
+let r = upsertIdentity(room, { id: 'peer-a', clientId: 'u-1', name: 'Lukas', stage: false });
+assert.strictEqual(r.isNew, true);
+markOffline(room, 'peer-a', 1000);
+assert.strictEqual(room.people[0].connected, false, 'saiu sem querer = reconectando, não apagado');
+r = upsertIdentity(room, { id: 'peer-b', clientId: 'u-1', name: 'Lukas', stage: false });
+assert.strictEqual(r.isNew, false);
+assert.strictEqual(r.replacedConnId, 'peer-a', 'conexão antiga é substituída');
+assert.strictEqual(room.people.length, 1, 'voltou sem duplicar');
+assert.strictEqual(room.people[0].connected, true);
+assert.strictEqual(room.queue[0].byId, 'u-1', 'pedido preservado pra mesma pessoa');
+upsertIdentity(room, { id: 'peer-c', clientId: 'u-2', name: 'Ana', stage: false });
+markOffline(room, 'peer-c', 1000);
+assert.strictEqual(purgeGhosts(room, 1000 + 121000), 1, 'fantasma expira depois da graça');
+assert.strictEqual(room.people.length, 1);
+// palco retomado substitui o palco antigo, não duplica
+upsertIdentity(room, { id: 'stage-1', clientId: 'stage:NEON', name: 'Palco', stage: true });
+upsertIdentity(room, { id: 'stage-2', clientId: 'stage:NEON', name: 'Palco', stage: true });
+assert.strictEqual(room.people.filter(p => p.stage).length, 1);
+
+// busca: formatos Piped / Invidious / descoberta de instâncias
+const piped = parsePipedResults({ items: [
+  { url: '/watch?v=dQw4w9WgXcQ', title: 'Evidências karaokê', uploaderName: 'Canal', thumbnail: 't.jpg' },
+  { url: '/watch?v=dQw4w9WgXcQ', title: 'duplicado' },
+  { url: '/channel/UC123', title: 'canal, não vídeo' }
+]});
+assert.strictEqual(piped.length, 1);
+assert.strictEqual(piped[0].videoId, 'dQw4w9WgXcQ');
+assert.strictEqual(piped[0].channel, 'Canal');
+const inv = parseInvidiousResults([{ type: 'video', videoId: 'dQw4w9WgXcQ', title: 'X', author: 'Y' }, { type: 'channel', authorId: 'UC1' }]);
+assert.strictEqual(inv.length, 1);
+assert.strictEqual(inv[0].thumb, 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg');
+const hosts = invidiousHostsFromDiscovery([
+  ['a', { api: true, cors: true, type: 'https', uri: 'https://a.example/', monitor: { down: false } }],
+  ['b', { api: false, cors: false, type: 'https', uri: 'https://b.example' }],
+  ['c', { api: true, cors: true, type: 'onion', uri: 'http://c.onion' }],
+  ['d', { api: true, cors: true, type: 'https', uri: 'https://d.example', monitor: { down: true } }]
+]);
+assert.deepStrictEqual(hosts, ['https://a.example'], 'só instância https com API+CORS e no ar');
+
+console.log('Todos os testes passaram ✔ (código/PIN, links, detector, pontuação, identidade/reconexão e busca)');
