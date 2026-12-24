@@ -29,7 +29,28 @@ body.stage-mode .wrap{max-width:none;padding:0}
 #stage{position:fixed;inset:0;background:#000;overflow:hidden;z-index:10}
 #stage .video-box{position:absolute;inset:0;width:100%;height:100%;aspect-ratio:auto;border:0;border-radius:0;box-shadow:none}
 .stage-top{position:absolute;top:0;left:0;right:0;z-index:8;display:flex;gap:14px;align-items:flex-start;justify-content:space-between;padding:12px 18px;background:linear-gradient(180deg,rgba(5,2,12,.88),rgba(5,2,12,.45) 70%,transparent);pointer-events:none}
-.stage-top button,.stage-top .badge{pointer-events:auto}
+.stage-top button,.stage-top 
+/* avisos temporários: somem em 5s com fade */
+.notice{transition:opacity .45s ease}
+.notice.fading,.toast.fading{opacity:0}
+#stage-toast{position:absolute;top:110px;left:50%;transform:translateX(-50%);z-index:6;width:max-content;max-width:92vw;pointer-events:none}
+.toast{background:rgba(30,11,56,.92);border:2px solid var(--cyan);border-radius:999px;padding:10px 22px;font-size:1.15rem;font-weight:700;text-align:center;box-shadow:0 0 26px #22d3ee66;transition:opacity .45s ease;animation:toast-in .3s ease}
+@keyframes toast-in{from{opacity:0;transform:translateY(-10px)}to{opacity:1;transform:none}}
+/* nota final em círculo no centro do palco */
+.final-score{position:absolute;inset:0;z-index:9;display:grid;place-items:center;pointer-events:none;background:radial-gradient(circle at 50% 50%,rgba(5,2,12,.25),rgba(5,2,12,.62) 75%)}
+.final-circle{width:min(62vmin,460px);aspect-ratio:1;border-radius:50%;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;background:radial-gradient(circle at 50% 38%,rgba(30,11,56,.96),rgba(7,3,15,.96) 72%);animation:final-pop .55s cubic-bezier(.2,1.6,.4,1)}
+@keyframes final-pop{from{opacity:0;transform:scale(.55)}to{opacity:1;transform:scale(1)}}
+.final-score.cyan .final-circle{border:6px solid var(--cyan);box-shadow:0 0 70px #22d3ee99,inset 0 0 50px #22d3ee44}
+.final-score.green .final-circle{border:6px solid var(--green);box-shadow:0 0 70px #22c55e99,inset 0 0 50px #22c55e44}
+.final-score.red .final-circle{border:6px solid var(--red);box-shadow:0 0 70px #ef444499,inset 0 0 50px #ef444444}
+.final-by{font-size:clamp(1.1rem,3.4vmin,1.7rem);font-weight:800;color:var(--muted);max-width:82%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.final-number{font-size:clamp(6rem,24vmin,11rem);font-weight:900;line-height:.95}
+.final-score.cyan .final-number{color:var(--cyan);text-shadow:0 0 44px #22d3eecc}
+.final-score.green .final-number{color:var(--green);text-shadow:0 0 44px #22c55ecc}
+.final-score.red .final-number{color:var(--red);text-shadow:0 0 44px #ef4444cc}
+.final-of{color:var(--muted);font-weight:800;letter-spacing:.24em}
+.final-verdict{margin-top:.35em;font-size:clamp(1.1rem,3.6vmin,1.8rem);font-weight:900}
+.badge{pointer-events:auto}
 .stage-top .code{font-size:clamp(1.8rem,4.5vw,3.2rem);line-height:1}
 .stage-top .pin{font-size:1rem}
 .stage-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;align-items:center}
@@ -125,6 +146,8 @@ canvas#scope{width:100%;height:150px;background:#05020c;border:2px solid var(--l
     </div>
   </div>
   <div id="stage-msg"></div>
+  <div id="stage-toast" aria-live="polite"></div>
+  <div id="final-score" class="hidden" aria-live="polite"></div>
 
   <aside class="stage-drawer" id="stage-drawer" aria-hidden="true" inert>
     <button class="secondary drawer-close" id="btn-drawer-close">✕ Fechar painel — voltar pro vídeo</button>

@@ -7,7 +7,11 @@ microfone liberado pelo navegador.
   **sobreposta** a ele: código da sala e botões em faixa translúcida no topo,
   **osciloscópio e contador de afinação na parte inferior** — **vermelho**
   desafinou, **verde** mandando bem, **azul ciano** excepcional — com nota
-  final de 0 a 100. Busca, fila, quem está na sala e últimas notas abrem num
+  final de 0 a 100 — ao encerrar, a nota aparece em destaque num **círculo
+  grande no centro da tela**, na cor do desempenho, e some sozinha. Avisos
+  de evento (alguém entrou/voltou, pedido enviado) também somem depois de
+  5 segundos, deixando a tela limpa; só mensagens que exigem ação ficam.
+  Busca, fila, quem está na sala e últimas notas abrem num
   painel lateral recolhível (botões 🔎 Buscar e 🎵 Fila), sem esconder o vídeo.
 - **Sala com cadastro:** criar o palco gera **código da sala + PIN**. Com
   código + PIN, qualquer aparelho retoma o mesmo palco (mesma fila).

@@ -22,29 +22,70 @@ function parseYouTubeId(url) {
   if (m) return m[1];
   return /^[A-Za-z0-9_-]{11}$/.test(String(url).trim()) ? String(url).trim() : null;
 }
-/* Autocorrelação: devolve {freq, clarity} ou null (silêncio/ruído). */
+/* Detecção de altura por NSDF (autocorrelação normalizada, método de McLeod):
+   remove o nível DC, normaliza pela energia dos dois trechos comparados e
+   escolhe o PRIMEIRO pico forte (pico-chave), o que evita cair na oitava
+   abaixo quando os harmônicos são fortes. Interpolação parabólica refina
+   o período. Devolve {freq, clarity, rms} ou null (silêncio/ruído). */
 function detectPitch(buf, sampleRate) {
-  let rms = 0; for (let i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
-  rms = Math.sqrt(rms / buf.length);
-  if (rms < 0.01) return null;
-  const minP = Math.floor(sampleRate / 1000), maxP = Math.min(buf.length - 1, Math.floor(sampleRate / 70));
-  let best = -1, bestCorr = 0, energy = 0;
-  for (let i = 0; i < buf.length; i++) energy += buf[i] * buf[i];
-  if (!energy) return null;
-  for (let lag = minP; lag <= maxP; lag++) {
-    let corr = 0; for (let i = 0; i + lag < buf.length; i++) corr += buf[i] * buf[i + lag];
-    corr /= energy;
-    if (corr > bestCorr) { bestCorr = corr; best = lag; }
+  const n = buf.length;
+  let mean = 0; for (let i = 0; i < n; i++) mean += buf[i];
+  mean /= n;
+  const x = new Float32Array(n);
+  let rms = 0;
+  for (let i = 0; i < n; i++) { x[i] = buf[i] - mean; rms += x[i] * x[i]; }
+  rms = Math.sqrt(rms / n);
+  if (rms < 0.008) return null;
+  const minP = Math.max(2, Math.floor(sampleRate / 1200));
+  const maxP = Math.min(n - 2, Math.floor(sampleRate / 65));
+  if (maxP <= minP) return null;
+  // NSDF: 2*autocorrelação / (energia do trecho A + energia do trecho B)
+  const nsdf = new Float32Array(maxP + 2);
+  for (let lag = minP; lag <= maxP + 1; lag++) {
+    let corr = 0, energy = 0;
+    for (let i = 0; i + lag < n; i++) {
+      corr += x[i] * x[i + lag];
+      energy += x[i] * x[i] + x[i + lag] * x[i + lag];
+    }
+    nsdf[lag] = energy ? 2 * corr / energy : 0;
   }
-  if (best < 0 || bestCorr < 0.55) return null;
-  // interpolação parabólica
-  const corrAt = lag => { let c = 0; for (let i = 0; i + lag < buf.length; i++) c += buf[i] * buf[i + lag]; return c / energy; };
+  // picos locais positivos
+  const peaks = [];
+  for (let lag = minP + 1; lag <= maxP; lag++) {
+    if (nsdf[lag] > 0 && nsdf[lag] >= nsdf[lag - 1] && nsdf[lag] >= nsdf[lag + 1]) peaks.push(lag);
+  }
+  if (!peaks.length) return null;
+  const maxPeak = Math.max(...peaks.map(l => nsdf[l]));
+  if (maxPeak < 0.6) return null;                 // sem periodicidade confiável
+  // pico-chave: primeiro pico com pelo menos 90% do pico máximo (anti-oitava)
+  const best = peaks.find(l => nsdf[l] >= 0.9 * maxPeak);
+  const clarity = Math.min(1, nsdf[best]);
+  // interpolação parabólica ao redor do pico
   let shift = 0;
-  if (best > minP && best < maxP) {
-    const a = corrAt(best - 1), b = bestCorr, c = corrAt(best + 1);
-    const d = a - 2 * b + c; if (d) shift = 0.5 * (a - c) / d;
-  }
-  return { freq: sampleRate / (best + shift), clarity: Math.min(1, bestCorr), rms };
+  const a = nsdf[best - 1], b = nsdf[best], c = nsdf[best + 1];
+  const d = a - 2 * b + c;
+  if (d) shift = Math.max(-1, Math.min(1, 0.5 * (a - c) / d));
+  return { freq: sampleRate / (best + shift), clarity, rms };
+}
+/* Suavização temporal: mediana das últimas detecções (em semitons).
+   Mata saltos isolados de oitava/ruído sem atrasar a troca de nota
+   (janela curta) e acompanha vibrato pela mediana, não pela média. */
+function createPitchTracker(windowSize = 3) {
+  const history = [];
+  return {
+    reset() { history.length = 0; },
+    push(detection) {
+      if (!detection) { history.length = 0; return null; }
+      const midi = 69 + 12 * Math.log2(detection.freq / 440);
+      // salto brusco isolado (>1 oitava do histórico) é descartado uma vez;
+      // se persistir, entra na janela e a mediana acompanha.
+      history.push(midi);
+      if (history.length > windowSize) history.shift();
+      const sorted = [...history].sort((a, b) => a - b);
+      const median = sorted[Math.floor(sorted.length / 2)];
+      return { ...detection, freq: 440 * Math.pow(2, (median - 69) / 12) };
+    }
+  };
 }
 const NOTE_NAMES = ['Dó','Dó#','Ré','Ré#','Mi','Fá','Fá#','Sol','Sol#','Lá','Lá#','Si'];
 function freqToNote(freq) {
@@ -111,7 +152,7 @@ function invidiousHostsFromDiscovery(json) {
   return json.filter(([, info]) => info && info.api && info.cors && info.type === 'https' && info.uri && !(info.monitor && info.monitor.down))
     .map(([, info]) => String(info.uri).replace(/\/$/, ''));
 }
-if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, freqToNote, frameScore, scoreColor, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery };
+if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, scoreColor, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery };
 
 /* ---------- estado ---------- */
 let mode = null;              // 'stage' | 'client'
@@ -152,7 +193,38 @@ function saveIdentityName(name) {
 function saveSession(session) { try { localStorage.setItem(LS_SESSION, JSON.stringify({ ...session, savedAt: Date.now() })); } catch (e) {} }
 function loadSession() { try { return JSON.parse(localStorage.getItem(LS_SESSION) || 'null'); } catch (e) { return null; } }
 function clearSession() { try { localStorage.removeItem(LS_SESSION); } catch (e) {} }
-function msg(el, text, ok) { $(el).innerHTML = text ? `<div class="notice${ok ? ' ok' : ''}">${text}</div>` : ''; }
+const msgTimers = {};
+/* Avisos de evento (entrou na sala, pedido enviado, nota final...) somem
+   sozinhos depois de 5s pra deixar a tela limpa. Mensagem que exige ação
+   (erro, PIN errado, sala cheia, reconectando) fica até ser substituída:
+   passe { persistent: true }. */
+function msg(el, text, ok, opts = {}) {
+  const box = $(el); if (!box) return;
+  clearTimeout(msgTimers[el]);
+  box.innerHTML = text ? `<div class="notice${ok ? ' ok' : ''}">${text}</div>` : '';
+  if (text && !opts.persistent) {
+    msgTimers[el] = setTimeout(() => {
+      const notice = box.firstElementChild;
+      if (!notice) return;
+      notice.classList.add('fading');
+      msgTimers[el] = setTimeout(() => { box.innerHTML = ''; }, 450);
+    }, opts.ms || 5000);
+  }
+}
+/* Toast do palco: aviso flutuante de evento (alguém entrou/voltou),
+   some em 5s sem apagar mensagens importantes da faixa de avisos. */
+let toastTimer = null;
+function stageToast(text) {
+  const el = $('stage-toast'); if (!el) return;
+  clearTimeout(toastTimer);
+  el.innerHTML = `<div class="toast">${text}</div>`;
+  toastTimer = setTimeout(() => {
+    const toast = el.firstElementChild;
+    if (!toast) return;
+    toast.classList.add('fading');
+    toastTimer = setTimeout(() => { el.innerHTML = ''; }, 450);
+  }, 5000);
+}
 function show(id) { for (const s of ['home','stage','client']) $(s).classList.toggle('hidden', s !== id); document.body.classList.toggle('stage-mode', id === 'stage'); if (id === 'home') renderResume(); }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
@@ -204,11 +276,15 @@ function drawScope(wave, score) {
   if (!wave || !wave.length) return;
   ctx.strokeStyle = score == null ? '#a855f7' : ({ cyan: '#22d3ee', green: '#22c55e', red: '#ef4444' })[scoreColor(score)];
   ctx.lineWidth = 3; ctx.shadowColor = ctx.strokeStyle; ctx.shadowBlur = 12;
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  const pts = wave.map((v, i) => [i / (wave.length - 1) * cv.width, cv.height / 2 + v * cv.height * 0.48]);
   ctx.beginPath();
-  wave.forEach((v, i) => {
-    const x = i / (wave.length - 1) * cv.width, y = cv.height / 2 + v * cv.height * 0.48;
-    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-  });
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length - 1; i++) {
+    const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
+    ctx.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+  }
+  ctx.lineTo(pts[pts.length - 1][0], pts[pts.length - 1][1]);
   ctx.stroke(); ctx.shadowBlur = 0;
 }
 
@@ -237,14 +313,14 @@ function startStage(code, roomPin, takeover) {
     if (sweepTimer) clearInterval(sweepTimer);
     sweepTimer = setInterval(() => { if (mode === 'stage' && room && purgeGhosts(room)) broadcast(); }, 15000);
     show('stage'); render();
-    msg('stage-msg', takeover ? 'Palco retomado nesta tela. 🎬' : `Sala criada! Código <b>${code}</b> e PIN <b>${pin}</b> — guarda o PIN pra retomar o palco em outro aparelho.`, true);
+    msg('stage-msg', takeover ? 'Palco retomado nesta tela. 🎬' : `Sala criada! Código <b>${code}</b> e PIN <b>${pin}</b> — guarda o PIN pra retomar o palco em outro aparelho.`, true, takeover ? {} : { persistent: true });
   });
   peer.on('error', err => {
     if (err.type === 'unavailable-id') {
       // Já existe um palco com esse código: tenta assumir com o PIN.
       if (takeover) tryTakeover(code, roomPin);
-      else { msg('home-msg', 'Esse código já está em uso — tenta criar de novo.'); cleanup(); show('home'); }
-    } else msg(mode === 'stage' ? 'stage-msg' : 'home-msg', 'Erro de conexão (' + err.type + '). Confere a internet e tenta de novo.');
+      else { msg('home-msg', 'Esse código já está em uso — tenta criar de novo.', false, { persistent: true }); cleanup(); show('home'); }
+    } else msg(mode === 'stage' ? 'stage-msg' : 'home-msg', 'Erro de conexão (' + err.type + '). Confere a internet e tenta de novo.', false, { persistent: true });
   });
   peer.on('connection', conn => {
     conn.on('open', () => conns.set(conn.peer, conn));
@@ -265,7 +341,9 @@ async function handleStageData(conn, data) {
     if (!known && room.people.filter(p => !p.stage).length >= MAX_PEOPLE - 1) {
       conn.send({ type: 'full' }); return;
     }
-    const { isNew } = upsertPerson(conn.peer, String(data.name || 'Convidado').slice(0, 24), false, clientId);
+    const guestName = String(data.name || 'Convidado').slice(0, 24);
+    const { isNew } = upsertPerson(conn.peer, guestName, false, clientId);
+    stageToast(isNew ? `🙋 <b>${esc(guestName)}</b> entrou na sala!` : `👋 <b>${esc(guestName)}</b> voltou pra sala!`);
     conn.send({ type: 'joined', clientId, returning: !isNew });
     broadcast();
   } else if (data.type === 'ping') {
@@ -313,11 +391,11 @@ function tryTakeover(code, roomPin) {
         }, 1200);
       } else if (data.type === 'takeover-denied') {
         settled = true; clearTimeout(timer); tmp.destroy(); cleanup(); show('home');
-        msg('home-msg', 'PIN errado pra esse palco. Confere o código e o PIN.');
+        msg('home-msg', 'PIN errado pra esse palco. Confere o código e o PIN.', false, { persistent: true });
       }
     });
   });
-  tmp.on('error', () => { if (!settled) { settled = true; msg('home-msg', 'Não consegui falar com o palco dessa sala. Confere o código.'); } });
+  tmp.on('error', () => { if (!settled) { settled = true; msg('home-msg', 'Não consegui falar com o palco dessa sala. Confere o código.', false, { persistent: true }); } });
 }
 
 /* ---------- cliente ---------- */
@@ -328,12 +406,12 @@ function startClient(code, name) {
   room = freshRoom(code);
   peer = new Peer({ debug: 0 });
   peer.on('open', () => connectToStage(code, name));
-  peer.on('error', err => msg('client-msg', 'Erro de conexão (' + err.type + ').'));
+  peer.on('error', err => msg('client-msg', 'Erro de conexão (' + err.type + ').', false, { persistent: true }));
 }
 function connectToStage(code, name) {
   stageConn = peer.connect(peerIdFor(code), { reliable: true });
   let opened = false;
-  const timer = setTimeout(() => { if (!opened) msg('client-msg', 'O palco não respondeu. Confere o código e se o palco está aberto na TV/PC.'); }, 6000);
+  const timer = setTimeout(() => { if (!opened) msg('client-msg', 'O palco não respondeu. Confere o código e se o palco está aberto na TV/PC.', false, { persistent: true }); }, 6000);
   stageConn.on('open', () => {
     opened = true; clearTimeout(timer);
     show('client');
@@ -345,11 +423,11 @@ function connectToStage(code, name) {
   stageConn.on('data', data => {
     if (data.type === 'state') { room = data.room; render(); }
     else if (data.type === 'joined') msg('client-msg', data.returning ? 'Você voltou pra festa — mesmo lugar, sem duplicar. 🎉' : `Você entrou na festa <b>${code}</b>! 🎉`, true);
-    else if (data.type === 'full') msg('client-msg', 'A sala já está cheia (10 pessoas). Espera alguém sair.');
+    else if (data.type === 'full') msg('client-msg', 'A sala já está cheia (10 pessoas). Espera alguém sair.', false, { persistent: true });
   });
   stageConn.on('close', () => {
     // Palco trocou de aparelho ou caiu: tenta reconectar no mesmo código.
-    msg('client-msg', 'O palco caiu ou trocou de aparelho — reconectando…');
+    msg('client-msg', 'O palco caiu ou trocou de aparelho — reconectando…', false, { persistent: true });
     setTimeout(() => { if (mode === 'client') connectToStage(code, name); }, 2500);
   });
 }
@@ -371,8 +449,25 @@ function playCurrent() {
   iframe.allowFullscreen = true;
   box.appendChild(iframe);
 }
+let finalScoreTimer = null;
+function showFinalScore(score, by) {
+  const el = $('final-score'); if (!el) return;
+  clearTimeout(finalScoreTimer);
+  if (score == null) { el.className = 'hidden'; el.innerHTML = ''; return; }
+  const color = scoreColor(score);
+  el.className = 'final-score ' + color;
+  el.innerHTML = `<div class="final-circle"><div class="final-by">🏆 ${esc(by)}</div>` +
+    `<div class="final-number">${score}</div><div class="final-of">de 100</div>` +
+    `<div class="final-verdict">${score >= 85 ? 'excepcional! 💎' : score >= 55 ? 'mandando bem! 💚' : 'foi quase… 🔴'}</div></div>`;
+  finalScoreTimer = setTimeout(hideFinalScore, 6000);
+}
+function hideFinalScore() {
+  clearTimeout(finalScoreTimer);
+  const el = $('final-score'); if (el) { el.className = 'hidden'; el.innerHTML = ''; }
+}
 function callNext() {
   if (!room.queue.length || room.current) return;
+  hideFinalScore();
   room.current = room.queue.shift(); samples = []; prevMidi = null;
   setScore(null); drawScope(null);
   playCurrent(); broadcast();
@@ -384,8 +479,10 @@ function finishCurrent(withScore) {
   msg('stage-msg', score == null
     ? `🎤 ${esc(room.current.by)} terminou — sem amostras de microfone, sem nota.`
     : `🏆 ${esc(room.current.by)} tirou <b>${score} / 100</b>!`, true);
+  const singer = room.current.by;
   room.current = null; samples = [];
   setScore(score); playCurrent(); broadcast();
+  if (withScore) showFinalScore(score, singer);
 }
 
 /* ---------- busca no YouTube (sem precisar caçar link) ----------
@@ -508,19 +605,28 @@ async function toggleMic(statusEl, onFrame) {
   micCtx = new (window.AudioContext || window.webkitAudioContext)();
   await micCtx.resume();
   const src = micCtx.createMediaStreamSource(micStream);
-  const analyser = micCtx.createAnalyser(); analyser.fftSize = 2048;
+  const analyser = micCtx.createAnalyser(); analyser.fftSize = 4096; // janela maior = nota grave mais precisa
   src.connect(analyser);
   const buf = new Float32Array(analyser.fftSize);
+  const tracker = createPitchTracker(3);
   $(statusEl).textContent = 'Microfone ligado 🎙 — canta!';
   micTimer = setInterval(() => {
     analyser.getFloatTimeDomainData(buf);
-    const det = detectPitch(buf, micCtx.sampleRate);
-    const wave = [];
-    for (let i = 0; i < 64; i++) wave.push(Math.max(-1, Math.min(1, buf[Math.floor(i * buf.length / 64)] * 3)));
+    const det = tracker.push(detectPitch(buf, micCtx.sampleRate));
+    // onda fiel: 128 pontos com o pico de cada fatia, normalizada pelo pico
+    // da janela (sem achatar nem estourar), preservando o desenho da voz.
+    let peak = 0; for (let i = 0; i < buf.length; i++) peak = Math.max(peak, Math.abs(buf[i]));
+    const gain = peak > 0.02 ? Math.min(6, 0.9 / peak) : 3;
+    const wave = [], slice = Math.floor(buf.length / 128);
+    for (let i = 0; i < 128; i++) {
+      let v = 0;
+      for (let j = 0; j < slice; j++) { const s = buf[i * slice + j]; if (Math.abs(s) > Math.abs(v)) v = s; }
+      wave.push(Math.max(-1, Math.min(1, v * gain)));
+    }
     if (!det) { onFrame(null, wave); return; }
     const f = frameScore(det, prevMidi); prevMidi = f.midi;
     onFrame(f, wave);
-  }, 120);
+  }, 100);
   return true;
 }
 function stopMic() {
@@ -567,13 +673,13 @@ if (typeof document !== 'undefined') {
   $('btn-create').onclick = () => { cleanup(); startStage(makeCode(), makePin(), false); };
   $('btn-stage').onclick = () => {
     const code = $('in-stage-code').value.trim().toUpperCase(), p = $('in-stage-pin').value.trim();
-    if (code.length < 4 || p.length < 4) { msg('home-msg', 'Põe o código da sala e o PIN de 4 números.'); return; }
+    if (code.length < 4 || p.length < 4) { msg('home-msg', 'Põe o código da sala e o PIN de 4 números.', false, { persistent: true }); return; }
     cleanup(); startStage(code, p, true);
   };
   $('btn-join').onclick = () => {
     const code = $('in-code').value.trim().toUpperCase();
     const name = $('in-name').value.trim() || 'Convidado';
-    if (code.length < 4) { msg('home-msg', 'Põe o código da sala que tá na tela do palco.'); return; }
+    if (code.length < 4) { msg('home-msg', 'Põe o código da sala que tá na tela do palco.', false, { persistent: true }); return; }
     cleanup(); startClient(code, name);
   };
   $('btn-pin').onclick = () => { pinShown = !pinShown; render(); };

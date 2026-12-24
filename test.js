@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('assert');
-const { makeCode, makePin, parseYouTubeId, detectPitch, freqToNote, frameScore, scoreColor, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery } = require('./app.js');
+const { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, scoreColor, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery } = require('./app.js');
 
 // código e PIN
 assert.strictEqual(makeCode(() => 0).length, 4);
@@ -29,6 +29,76 @@ for (const f of [130.81, 196, 261.63, 329.63, 440, 523.25, 659.25]) {
   assert.ok(cents < 15, `erro de ${cents.toFixed(1)} cents em ${f}Hz`);
 }
 assert.strictEqual(detectPitch(new Float32Array(2048), 48000), null, 'silêncio tem que ser rejeitado');
+
+
+// detector v2: janela maior, harmônico forte (anti-oitava), ruído, vibrato, DC
+function toneN(freq, n, sr = 48000, harmonics = [0.5, 0.25, 0.1], dc = 0) {
+  const buf = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / sr;
+    buf[i] = dc + harmonics.reduce((acc, amp, h) => acc + amp * Math.sin(2 * Math.PI * freq * (h + 1) * t), 0);
+  }
+  return buf;
+}
+const centsOff = (det, f) => Math.abs(1200 * Math.log2(det.freq / f));
+// grave com janela de 4096 (a que o microfone usa agora)
+for (const f of [82.41, 110, 164.81]) {
+  const det = detectPitch(toneN(f, 4096), 48000);
+  assert.ok(det && centsOff(det, f) < 10, `grave ${f}Hz impreciso: ${det && det.freq}`);
+}
+// 2º harmônico mais forte que a fundamental: não pode dobrar a oitava
+{
+  const det = detectPitch(toneN(220, 4096, 48000, [0.18, 0.55, 0.3, 0.12]), 48000);
+  assert.ok(det && centsOff(det, 220) < 20, 'harmônico forte dobrou a oitava: ' + (det && det.freq));
+}
+// nível DC (microfone barato) não pode quebrar a detecção
+{
+  const det = detectPitch(toneN(330, 4096, 48000, [0.4, 0.2], 0.35), 48000);
+  assert.ok(det && centsOff(det, 330) < 15, 'DC quebrou a detecção: ' + (det && det.freq));
+}
+// ruído leve por cima da voz
+{
+  let seed = 42; const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648 - 0.5;
+  const buf = toneN(262, 4096);
+  for (let i = 0; i < buf.length; i++) buf[i] += rand() * 0.08;
+  const det = detectPitch(buf, 48000);
+  assert.ok(det && centsOff(det, 262) < 25, 'ruído leve quebrou a detecção: ' + (det && det.freq));
+}
+// vibrato ±40 cents a 5,5Hz: a mediana do tracker fica perto da nota central
+{
+  const sr = 48000, tracker = createPitchTracker(3);
+  let phase = 0, last = null;
+  for (let frame = 0; frame < 12; frame++) {
+    const buf = new Float32Array(4096);
+    for (let i = 0; i < buf.length; i++) {
+      const t = (frame * buf.length + i) / sr;
+      const f = 440 * Math.pow(2, (40 * Math.sin(2 * Math.PI * 5.5 * t)) / 1200);
+      phase += 2 * Math.PI * f / sr;
+      buf[i] = 0.5 * Math.sin(phase) + 0.2 * Math.sin(2 * phase);
+    }
+    const det = tracker.push(detectPitch(buf, sr));
+    if (det) last = det;
+  }
+  assert.ok(last && centsOff(last, 440) < 45, 'vibrato fugiu da nota: ' + (last && last.freq));
+}
+// tracker mata salto isolado de oitava, mas acompanha troca de nota persistente
+{
+  const tracker = createPitchTracker(3);
+  tracker.push({ freq: 440, clarity: 0.9 }); tracker.push({ freq: 440, clarity: 0.9 });
+  const glitch = tracker.push({ freq: 880, clarity: 0.9 });
+  assert.ok(centsOff(glitch, 440) < 10, 'salto isolado de oitava vazou: ' + glitch.freq);
+  tracker.push({ freq: 523.25, clarity: 0.9 });
+  const moved = tracker.push({ freq: 523.25, clarity: 0.9 });
+  assert.ok(centsOff(moved, 523.25) < 10, 'troca de nota não acompanhou: ' + moved.freq);
+  assert.strictEqual(tracker.push(null), null, 'silêncio limpa o tracker');
+}
+// só ruído, sem voz: rejeita
+{
+  let seed = 7; const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648 - 0.5;
+  const buf = new Float32Array(4096);
+  for (let i = 0; i < buf.length; i++) buf[i] = rand() * 0.3;
+  assert.strictEqual(detectPitch(buf, 48000), null, 'ruído puro tem que ser rejeitado');
+}
 
 // nota e pontuação
 assert.strictEqual(freqToNote(440).name, 'Lá');
@@ -83,4 +153,4 @@ const hosts = invidiousHostsFromDiscovery([
 ]);
 assert.deepStrictEqual(hosts, ['https://a.example'], 'só instância https com API+CORS e no ar');
 
-console.log('Todos os testes passaram ✔ (código/PIN, links, detector, pontuação, identidade/reconexão e busca)');
+console.log('Todos os testes passaram ✔ (código/PIN, links, detector preciso + tracker, pontuação, identidade/reconexão e busca)');
