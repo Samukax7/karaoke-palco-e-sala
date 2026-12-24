@@ -607,14 +607,22 @@ if (typeof document !== 'undefined') {
     e.target.textContent = on ? '🎙 Desligar microfone do celular' : '🎙 Usar meu celular como microfone';
   };
   const drawer = $('stage-drawer');
+  const setDrawer = open => {
+    drawer.classList.toggle('open', open);
+    drawer.setAttribute('aria-hidden', String(!open));
+    drawer.inert = !open;
+    $('btn-drawer-search').setAttribute('aria-expanded', String(open && drawer.dataset.target === 'drawer-search'));
+    $('btn-drawer-queue').setAttribute('aria-expanded', String(open && drawer.dataset.target === 'drawer-queue'));
+  };
   const toggleDrawer = targetId => {
     const opening = !drawer.classList.contains('open') || drawer.dataset.target !== targetId;
-    drawer.classList.toggle('open', opening);
     drawer.dataset.target = targetId;
+    setDrawer(opening);
     if (opening) $(targetId).scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
   $('btn-drawer-search').onclick = () => toggleDrawer('drawer-search');
   $('btn-drawer-queue').onclick = () => toggleDrawer('drawer-queue');
+  $('btn-drawer-close').onclick = () => setDrawer(false);
   renderResume();
   drawScope(null);
 }
