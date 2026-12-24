@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Karaokê Palco e Sala</title>
+<meta name="description" content="Karaokê de festa: palco na TV, galera pede pelo celular, contador de afinação vermelho, verde e ciano.">
+<style>
+:root{--bg:#07030f;--panel:#150826;--panel2:#1e0b38;--neon:#a855f7;--neon2:#7c3aed;--pink:#ec4899;--cyan:#22d3ee;--green:#22c55e;--red:#ef4444;--text:#f5f0ff;--muted:#c4b5fd;--line:#3b1d6e}
+*{box-sizing:border-box}html,body{margin:0;background:radial-gradient(1200px 700px at 50% -10%,#2a1052 0,var(--bg) 55%);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;min-height:100%}
+a{color:var(--cyan)}button{font:inherit;cursor:pointer;border:0;border-radius:16px;padding:14px 20px;font-weight:800;background:linear-gradient(135deg,var(--neon),var(--pink));color:#fff;box-shadow:0 0 18px #a855f766}
+button.secondary{background:var(--panel2);border:2px solid var(--neon);box-shadow:none;color:var(--text)}
+button:disabled{opacity:.45;cursor:not-allowed}
+input{font:inherit;width:100%;padding:14px 16px;border-radius:14px;border:2px solid var(--line);background:#0d0518;color:var(--text);font-size:1.1rem}
+input:focus{outline:2px solid var(--cyan)}
+.wrap{max-width:1500px;margin:0 auto;padding:18px}
+.hidden{display:none!important}
+h1{font-size:clamp(2rem,6vw,4rem);margin:.2em 0;text-shadow:0 0 24px #a855f7aa}
+h1 .pink{color:var(--pink)}h1 .cyan{color:var(--cyan)}
+.sub{color:var(--muted);font-size:1.15rem;max-width:760px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px;margin-top:26px}
+.card{background:linear-gradient(160deg,var(--panel2),var(--panel));border:2px solid var(--line);border-radius:24px;padding:24px;box-shadow:0 0 30px #7c3aed33}
+.card h2{margin-top:0;font-size:1.6rem}.card p{color:var(--muted)}
+.row{display:flex;gap:12px;flex-wrap:wrap}.row>*{flex:1}.row button{flex:0 0 auto}
+.code{font-size:clamp(2.4rem,7vw,4.5rem);font-weight:900;letter-spacing:.18em;color:var(--cyan);text-shadow:0 0 26px #22d3ee99}
+.pin{font-size:1.4rem;color:var(--pink);font-weight:800;letter-spacing:.3em}
+.stage-grid{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:16px;align-items:start}
+@media(max-width:900px){.stage-grid{grid-template-columns:1fr}}
+.video-box{position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:20px;overflow:hidden;border:2px solid var(--neon);box-shadow:0 0 40px #a855f755}
+.video-box iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+.video-empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;color:var(--muted);font-size:1.3rem}
+.panel{background:linear-gradient(160deg,var(--panel2),var(--panel));border:2px solid var(--line);border-radius:20px;padding:18px;margin-bottom:16px}
+.panel h3{margin:0 0 10px;font-size:1.25rem}
+.queue{list-style:none;margin:0;padding:0;display:grid;gap:10px}
+.queue li{background:#0d0518;border:1px solid var(--line);border-radius:14px;padding:10px 12px}
+.queue .who{color:var(--pink);font-weight:800}
+.now{font-size:1.5rem;font-weight:900}.next{color:var(--muted)}
+.meter{display:grid;grid-template-columns:minmax(0,1fr) 220px;gap:16px;align-items:center;margin-top:16px}
+@media(max-width:700px){.meter{grid-template-columns:1fr}}
+canvas#scope{width:100%;height:150px;background:#05020c;border:2px solid var(--line);border-radius:18px}
+.score{font-size:5rem;font-weight:900;line-height:1;text-align:center;transition:color .2s}
+.score-label{text-align:center;color:var(--muted);font-weight:700}
+.red{color:var(--red);text-shadow:0 0 26px #ef444488}.green{color:var(--green);text-shadow:0 0 26px #22c55e88}.cyan-t{color:var(--cyan);text-shadow:0 0 30px #22d3eeaa}
+.results{display:grid;gap:10px;margin-top:14px}
+.result{display:flex;gap:12px;align-items:center;background:#0d0518;border:1px solid var(--line);border-radius:14px;padding:10px;text-align:left;width:100%;color:var(--text);font-weight:600;box-shadow:none}
+.result img{width:112px;aspect-ratio:16/9;object-fit:cover;border-radius:10px;background:#000}
+.result small{color:var(--muted);display:block}
+.notice{background:#2a0a1e;border:2px solid var(--pink);border-radius:16px;padding:14px 16px;margin:14px 0}
+.ok{background:#06281a;border-color:var(--green)}
+.small{color:var(--muted);font-size:.95rem}
+.badge{display:inline-block;background:var(--panel2);border:1px solid var(--neon);border-radius:999px;padding:4px 12px;font-weight:800}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<!-- TELA INICIAL -->
+<section id="home">
+  <h1>Karaokê <span class="pink">Palco</span> e <span class="cyan">Sala</span> 🎤</h1>
+  <p class="sub">O palco toca na TV ou no PC. A galera entra pelo celular com o código da sala, pede a música e canta — o contador mostra a afinação: <b style="color:var(--red)">vermelho</b> desafinou, <b style="color:var(--green)">verde</b> mandando bem, <b style="color:var(--cyan)">ciano</b> excepcional.</p>
+  <div id="home-msg"></div>
+  <div class="cards">
+    <div class="card">
+      <h2>🎬 Criar palco</h2>
+      <p>Abre uma sala nova nesta tela (TV/PC). Você recebe o código da sala e um PIN pra retomar o palco em outro aparelho.</p>
+      <button id="btn-create" style="width:100%">Criar palco</button>
+    </div>
+    <div class="card">
+      <h2>🔑 Entrar como palco</h2>
+      <p>Já tem uma sala? Entre com o código + PIN e retome o mesmo palco, com a mesma fila.</p>
+      <div class="row"><input id="in-stage-code" placeholder="Código (ex.: NEON)" maxlength="6" style="text-transform:uppercase"><input id="in-stage-pin" placeholder="PIN" maxlength="4" inputmode="numeric"></div>
+      <p><button id="btn-stage" class="secondary" style="width:100%">Entrar como palco</button></p>
+    </div>
+    <div class="card">
+      <h2>🙋 Entrar na festa</h2>
+      <p>Cliente pelo celular: põe teu nome e o código que tá na tela do palco. Até 10 pessoas na sala.</p>
+      <input id="in-name" placeholder="Teu nome" maxlength="24">
+      <p></p>
+      <div class="row"><input id="in-code" placeholder="Código da sala" maxlength="6" style="text-transform:uppercase"><button id="btn-join">Entrar</button></div>
+    </div>
+  </div>
+  <p class="small">O microfone é pedido pelo navegador na hora de cantar — no palco ou no celular de quem canta. A nota é estimada pelo encaixe da voz com o acompanhamento que o microfone ouve; é brincadeira de festa, não exame de conservatório. 😉</p>
+</section>
+
+<!-- PALCO -->
+<section id="stage" class="hidden">
+  <div class="row" style="align-items:center">
+    <div><div class="small">Código da sala — chama a galera</div><div class="code" id="stage-code">----</div>
+    <div class="small">PIN do palco (pra retomar em outro aparelho): <span class="pin" id="stage-pin">••••</span> <button class="secondary" id="btn-pin" style="padding:4px 12px">mostrar</button></div></div>
+    <div style="flex:0 0 auto;text-align:right"><span class="badge" id="stage-count">0/10 na sala</span><p><button class="secondary" id="btn-full">Tela cheia</button> <button class="secondary" id="btn-leave-stage">Sair deste aparelho</button></p></div>
+  </div>
+  <div id="stage-msg"></div>
+  <div class="stage-grid">
+    <div>
+      <div class="video-box" id="video-box"><div class="video-empty" id="video-empty">🎤<br>Ninguém cantando ainda.<br>Pede uma música pelo celular — ou busca aqui embaixo.</div></div>
+      <div class="panel" style="margin-top:16px">
+        <div class="now" id="now-singing">Palco livre</div>
+        <div class="next" id="next-up"></div>
+        <p class="row"><button id="btn-call">▶ Chamar próximo pra cantar</button><button class="secondary" id="btn-finish">Encerrar música e dar a nota</button><button class="secondary" id="btn-skip">Pular</button></p>
+        <div class="meter">
+          <canvas id="scope" width="900" height="150"></canvas>
+          <div><div class="score cyan-t" id="score">--</div><div class="score-label" id="score-label">contador de afinação</div></div>
+        </div>
+        <p class="row"><button class="secondary" id="btn-stage-mic">🎙 Ligar microfone do palco</button></p>
+        <p class="small" id="mic-status">Quem canta também pode usar o próprio celular como microfone — a TV não precisa de microfone nenhum.</p>
+      </div>
+      <div class="panel">
+        <h3>Pedir música no YouTube</h3>
+        <div class="row"><input id="stage-q" placeholder="Nome da música ou artista"><button data-search="stage">Buscar</button></div>
+        <div class="results" id="stage-results"></div>
+        <p class="small">Não achou? Cola o link do vídeo:</p>
+        <div class="row"><input id="stage-link" placeholder="https://www.youtube.com/watch?v=..."><button class="secondary" data-link="stage">Pedir pelo link</button></div>
+      </div>
+    </div>
+    <div>
+      <div class="panel"><h3>Fila da festa (<span id="queue-count">0</span> esperando)</h3><ul class="queue" id="queue"></ul><p class="small" id="queue-empty">Ninguém pediu ainda. Quem vai ser o primeiro?</p></div>
+      <div class="panel"><h3>Na sala</h3><ul class="queue" id="people"></ul></div>
+      <div class="panel"><h3>Últimas notas</h3><ul class="queue" id="history"></ul></div>
+    </div>
+  </div>
+</section>
+
+<!-- CLIENTE -->
+<section id="client" class="hidden">
+  <h1 style="font-size:2.2rem">Festa <span class="cyan" id="client-code">----</span></h1>
+  <p><span class="badge" id="client-count">- /10 na sala</span> <span class="badge" id="client-turn"></span></p>
+  <div id="client-msg"></div>
+  <div class="panel">
+    <div class="now" id="client-now">Esperando o palco…</div>
+    <div class="next" id="client-next"></div>
+    <p><button id="btn-phone-mic" style="width:100%">🎙 Usar meu celular como microfone</button></p>
+    <p class="small" id="phone-mic-status">Quando for tua vez, liga aqui: teu celular ouve tua voz, mede a afinação e manda só os dados pro palco. A voz não é transmitida nem gravada.</p>
+    <div class="score cyan-t" id="client-score" style="font-size:3.4rem">--</div>
+    <div class="score-label">tua afinação ao vivo</div>
+  </div>
+  <div class="panel">
+    <h3>Pedir música no YouTube</h3>
+    <div class="row"><input id="client-q" placeholder="Nome da música ou artista"><button data-search="client">Buscar</button></div>
+    <p class="small">A gente já procura a versão karaokê, com a letra na tela.</p>
+    <div class="results" id="client-results"></div>
+    <p class="small">Não achou? Cola o link do vídeo:</p>
+    <div class="row"><input id="client-link" placeholder="https://www.youtube.com/watch?v=..."><button class="secondary" data-link="client">Pedir pelo link</button></div>
+  </div>
+  <div class="panel"><h3>Fila da festa</h3><ul class="queue" id="client-queue"></ul></div>
+  <p><button class="secondary" id="btn-leave-client">Sair da festa</button></p>
+</section>
+
+</div>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
