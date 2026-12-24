@@ -5,10 +5,14 @@ microfone liberado pelo navegador.
 
 - **Palco (TV/PC):** o vídeo do YouTube ocupa a tela toda e a interface fica
   **sobreposta** a ele: código da sala e botões em faixa translúcida no topo,
-  **osciloscópio e contador de afinação na parte inferior** — **vermelho**
-  desafinou, **verde** mandando bem, **azul ciano** excepcional — com nota
-  final de 0 a 100 — ao encerrar, a nota aparece em destaque num **círculo
-  grande no centro da tela**, na cor do desempenho, e some sozinha. Avisos
+  **osciloscópio e contador de afinação na parte inferior**, em **quatro
+  cores**: **vermelho** péssimo (abaixo de 40), **amarelo** regular (40–64),
+  **verde** bom (65–84) e **azul ciano** excelente (85 ou mais) — com nota
+  final de 0 a 100. Quando o **vídeo do YouTube acaba**, o app detecta o fim
+  e encerra sozinho exibindo a nota num **círculo grande no centro da tela**,
+  na cor do desempenho; se alguém apertar **Encerrar** antes da hora, a nota
+  aparece do mesmo jeito, mas com a zoação **"aah, você desistiu"** 😅. O
+  círculo some sozinho depois de alguns segundos. Avisos
   de evento (alguém entrou/voltou, pedido enviado) também somem depois de
   5 segundos, deixando a tela limpa; só mensagens que exigem ação ficam.
   Busca, fila, quem está na sala e últimas notas abrem num

@@ -103,7 +103,28 @@ function frameScore(detection, prevMidi) {
   const score = Math.round(100 * (0.45 * detection.clarity + 0.35 * tune + 0.20 * stable));
   return { score: Math.max(0, Math.min(100, score)), note: freqToNote(detection.freq).name, cents, midi };
 }
-function scoreColor(score) { return score >= 85 ? 'cyan' : score >= 55 ? 'green' : 'red'; }
+/* Quatro cores da pontuação: vermelho péssimo, amarelo regular,
+   verde bom, ciano excelente. */
+function scoreColor(score) { return score >= 85 ? 'cyan' : score >= 65 ? 'green' : score >= 40 ? 'yellow' : 'red'; }
+function scoreVerdict(score) {
+  return score >= 85 ? 'excelente! 💎' : score >= 65 ? 'bom! 💚' : score >= 40 ? 'regular 🟡' : 'péssimo 🔴';
+}
+/* Veredito do círculo final: fim natural comemora; Encerrar antes da hora
+   ganha a zoação de desistência junto da nota. */
+function finalVerdict(score, gaveUp) {
+  return (gaveUp ? 'aah, você desistiu 😅 · ' : '') + scoreVerdict(score);
+}
+/* Mensagens do player do YouTube (IFrame API via postMessage): devolve o
+   estado numérico (0 = terminou, 1 = tocando, 2 = pausado...) ou null.
+   Aceita string JSON ou objeto, nos formatos onStateChange/infoDelivery. */
+function parseYouTubePlayerMessage(data) {
+  let msg = data;
+  if (typeof data === 'string') { try { msg = JSON.parse(data); } catch (e) { return null; } }
+  if (!msg || typeof msg !== 'object') return null;
+  if (msg.event === 'onStateChange' && typeof msg.info === 'number') return msg.info;
+  if (msg.event === 'infoDelivery' && msg.info && typeof msg.info.playerState === 'number') return msg.info.playerState;
+  return null;
+}
 function finalScore(samples) {
   const valid = samples.filter(s => typeof s === 'number');
   if (valid.length < 5) return null;
@@ -152,7 +173,7 @@ function invidiousHostsFromDiscovery(json) {
   return json.filter(([, info]) => info && info.api && info.cors && info.type === 'https' && info.uri && !(info.monitor && info.monitor.down))
     .map(([, info]) => String(info.uri).replace(/\/$/, ''));
 }
-if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, scoreColor, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery };
+if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery };
 
 /* ---------- estado ---------- */
 let mode = null;              // 'stage' | 'client'
@@ -265,16 +286,15 @@ function setScore(score, note) {
   const el = $('score'), label = $('score-label');
   if (score == null) { el.textContent = '--'; el.className = 'score cyan-t'; label.textContent = 'contador de afinação'; return; }
   el.textContent = score;
-  el.className = 'score ' + ({ cyan: 'cyan-t', green: 'green', red: 'red' })[scoreColor(score)];
-  label.textContent = (note ? 'nota ' + note + ' · ' : '') +
-    (score >= 85 ? 'excepcional! 💎' : score >= 55 ? 'mandando bem! 💚' : 'desafinou… volta pro tom 🔴');
+  el.className = 'score ' + ({ cyan: 'cyan-t', green: 'green', yellow: 'yellow', red: 'red' })[scoreColor(score)];
+  label.textContent = (note ? 'nota ' + note + ' · ' : '') + scoreVerdict(score);
 }
 function drawScope(wave, score) {
   const cv = $('scope'), ctx = cv.getContext('2d');
   ctx.clearRect(0, 0, cv.width, cv.height);
   ctx.strokeStyle = '#3b1d6e'; ctx.beginPath(); ctx.moveTo(0, cv.height / 2); ctx.lineTo(cv.width, cv.height / 2); ctx.stroke();
   if (!wave || !wave.length) return;
-  ctx.strokeStyle = score == null ? '#a855f7' : ({ cyan: '#22d3ee', green: '#22c55e', red: '#ef4444' })[scoreColor(score)];
+  ctx.strokeStyle = score == null ? '#a855f7' : ({ cyan: '#22d3ee', green: '#22c55e', yellow: '#facc15', red: '#ef4444' })[scoreColor(score)];
   ctx.lineWidth = 3; ctx.shadowColor = ctx.strokeStyle; ctx.shadowBlur = 12;
   ctx.lineJoin = 'round'; ctx.lineCap = 'round';
   const pts = wave.map((v, i) => [i / (wave.length - 1) * cv.width, cv.height / 2 + v * cv.height * 0.48]);
@@ -438,19 +458,48 @@ function requestSong(song) {
   if (mode === 'stage') { room.queue.push({ by: 'Palco', byId: 'stage:' + room.code, ...song }); broadcast(); }
   else { sendToStage({ type: 'request', by: myName, byId: myId, ...song }); msg('client-msg', `Pedido enviado: <b>${esc(song.title)}</b> 🎵`, true); }
 }
+let playerToken = 0; // invalida eventos de um vídeo que já saiu de cena
 function playCurrent() {
   const box = $('video-box');
+  const token = ++playerToken;
   box.querySelectorAll('iframe').forEach(f => f.remove());
   $('video-empty').style.display = room.current ? 'none' : '';
   if (!room.current) return;
   const iframe = document.createElement('iframe');
-  iframe.src = `https://www.youtube.com/embed/${room.current.videoId}?autoplay=1&rel=0&enablejsapi=1`;
+  iframe.id = 'yt-player';
+  iframe.dataset.token = String(token);
+  iframe.src = `https://www.youtube.com/embed/${room.current.videoId}?autoplay=1&rel=0&enablejsapi=1&origin=${encodeURIComponent(location.origin)}`;
   iframe.allow = 'autoplay; encrypted-media; fullscreen; picture-in-picture';
   iframe.allowFullscreen = true;
+  // Handshake da IFrame API: sem o "listening", o embed não manda os
+  // eventos de estado (inclusive o de fim do vídeo) pra página.
+  iframe.onload = () => {
+    const hello = () => { try { iframe.contentWindow.postMessage(JSON.stringify({ event: 'listening', id: 'yt-player' }), 'https://www.youtube.com'); } catch (e) {} };
+    hello();
+    // Repete por alguns segundos: se o player ainda estava acordando no
+    // primeiro "listening", um dos próximos pega — sem isso o fim do
+    // vídeo pode passar batido.
+    let tries = 0;
+    const iv = setInterval(() => {
+      if (++tries > 10 || token !== playerToken || !room || !room.current) { clearInterval(iv); return; }
+      hello();
+    }, 1000);
+  };
   box.appendChild(iframe);
 }
+/* Fim natural do vídeo: o player avisa (estado 0 = ENDED) e a música
+   encerra sozinha, exibindo a nota no círculo — sem precisar apertar nada.
+   Só aceita evento do iframe atual, da origem do YouTube, com música rolando. */
+function onYouTubeMessage(event) {
+  if (mode !== 'stage' || !room || !room.current) return;
+  if (!/^https:\/\/(www\.)?youtube(-nocookie)?\.com$/.test(event.origin || '')) return;
+  const iframe = $('yt-player');
+  if (!iframe || event.source !== iframe.contentWindow) return;
+  if (Number(iframe.dataset.token) !== playerToken) return;
+  if (parseYouTubePlayerMessage(event.data) === 0) finishCurrent(true, 'ended');
+}
 let finalScoreTimer = null;
-function showFinalScore(score, by) {
+function showFinalScore(score, by, gaveUp) {
   const el = $('final-score'); if (!el) return;
   clearTimeout(finalScoreTimer);
   if (score == null) { el.className = 'hidden'; el.innerHTML = ''; return; }
@@ -458,7 +507,7 @@ function showFinalScore(score, by) {
   el.className = 'final-score ' + color;
   el.innerHTML = `<div class="final-circle"><div class="final-by">🏆 ${esc(by)}</div>` +
     `<div class="final-number">${score}</div><div class="final-of">de 100</div>` +
-    `<div class="final-verdict">${score >= 85 ? 'excepcional! 💎' : score >= 55 ? 'mandando bem! 💚' : 'foi quase… 🔴'}</div></div>`;
+    `<div class="final-verdict">${esc(finalVerdict(score, gaveUp))}</div></div>`;
   finalScoreTimer = setTimeout(hideFinalScore, 6000);
 }
 function hideFinalScore() {
@@ -472,17 +521,24 @@ function callNext() {
   setScore(null); drawScope(null);
   playCurrent(); broadcast();
 }
-function finishCurrent(withScore) {
+/* reason: 'ended' = vídeo acabou sozinho; 'gave-up' = botão Encerrar antes
+   da hora (nota + "aah, você desistiu"); 'skip' = pular sem nota. */
+function finishCurrent(withScore, reason = 'gave-up') {
   if (!room.current) return;
+  const gaveUp = reason === 'gave-up';
   const score = withScore ? finalScore(samples) : null;
   room.history.push({ ...room.current, score });
   msg('stage-msg', score == null
-    ? `🎤 ${esc(room.current.by)} terminou — sem amostras de microfone, sem nota.`
-    : `🏆 ${esc(room.current.by)} tirou <b>${score} / 100</b>!`, true);
+    ? (gaveUp
+      ? `😅 Aah, ${esc(room.current.by)}, você desistiu — e sem amostras de microfone, ficou sem nota.`
+      : `🎤 ${esc(room.current.by)} terminou — sem amostras de microfone, sem nota.`)
+    : (gaveUp
+      ? `😅 Aah, ${esc(room.current.by)}, você desistiu… mas tirou <b>${score} / 100</b>!`
+      : `🏆 ${esc(room.current.by)} tirou <b>${score} / 100</b>!`), true);
   const singer = room.current.by;
   room.current = null; samples = [];
   setScore(score); playCurrent(); broadcast();
-  if (withScore) showFinalScore(score, singer);
+  if (withScore) showFinalScore(score, singer, gaveUp);
 }
 
 /* ---------- busca no YouTube (sem precisar caçar link) ----------
@@ -686,9 +742,10 @@ if (typeof document !== 'undefined') {
   $('btn-full').onclick = () => document.documentElement.requestFullscreen && document.documentElement.requestFullscreen();
   $('btn-leave-stage').onclick = () => { clearSession(); cleanup(); show('home'); };
   $('btn-leave-client').onclick = () => { clearSession(); cleanup(); show('home'); };
+  window.addEventListener('message', onYouTubeMessage);
   $('btn-call').onclick = callNext;
-  $('btn-finish').onclick = () => finishCurrent(true);
-  $('btn-skip').onclick = () => { if (room.current) finishCurrent(false); else if (room.queue.length) { room.queue.shift(); broadcast(); } };
+  $('btn-finish').onclick = () => finishCurrent(true, 'gave-up');
+  $('btn-skip').onclick = () => { if (room.current) finishCurrent(false, 'skip'); else if (room.queue.length) { room.queue.shift(); broadcast(); } };
   document.querySelectorAll('[data-search]').forEach(b => b.onclick = () => doSearch(b.dataset.search));
   document.querySelectorAll('[data-link]').forEach(b => b.onclick = () => doLink(b.dataset.link));
   for (const which of ['stage', 'client']) $(which + '-q').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(which); });
@@ -707,7 +764,7 @@ if (typeof document !== 'undefined') {
       if (!f) return;
       const el = $('client-score');
       el.textContent = f.score;
-      el.className = 'score ' + ({ cyan: 'cyan-t', green: 'green', red: 'red' })[scoreColor(f.score)];
+      el.className = 'score ' + ({ cyan: 'cyan-t', green: 'green', yellow: 'yellow', red: 'red' })[scoreColor(f.score)];
       sendToStage({ type: 'mic', by: myName, byId: myId, score: f.score, note: f.note, wave });
     });
     e.target.textContent = on ? '🎙 Desligar microfone do celular' : '🎙 Usar meu celular como microfone';

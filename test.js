@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('assert');
-const { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, scoreColor, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery } = require('./app.js');
+const { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery } = require('./app.js');
 
 // código e PIN
 assert.strictEqual(makeCode(() => 0).length, 4);
@@ -106,9 +106,32 @@ assert.strictEqual(freqToNote(261.63).name, 'Dó');
 const good = frameScore(detectPitch(tone(440), 48000), 69);
 const off = frameScore({ freq: 440 * Math.pow(2, 45 / 1200), clarity: 0.6, rms: 0.3 }, 69);
 assert.ok(good.score > off.score, 'nota no tom pontua mais que fora do tom');
-assert.strictEqual(scoreColor(90), 'cyan');
-assert.strictEqual(scoreColor(70), 'green');
-assert.strictEqual(scoreColor(30), 'red');
+// quatro cores: vermelho péssimo <40, amarelo regular 40-64,
+// verde bom 65-84, ciano excelente >=85 (fronteiras incluídas)
+assert.strictEqual(scoreColor(0), 'red');
+assert.strictEqual(scoreColor(39), 'red');
+assert.strictEqual(scoreColor(40), 'yellow');
+assert.strictEqual(scoreColor(64), 'yellow');
+assert.strictEqual(scoreColor(65), 'green');
+assert.strictEqual(scoreColor(84), 'green');
+assert.strictEqual(scoreColor(85), 'cyan');
+assert.strictEqual(scoreColor(100), 'cyan');
+assert.ok(scoreVerdict(30).includes('péssimo'));
+assert.ok(scoreVerdict(50).includes('regular'));
+assert.ok(scoreVerdict(70).includes('bom'));
+assert.ok(scoreVerdict(90).includes('excelente'));
+// fim natural comemora; Encerrar antes da hora zoa a desistência
+assert.ok(!finalVerdict(90, false).includes('desistiu'), 'fim natural não é desistência');
+assert.ok(finalVerdict(90, true).includes('aah, você desistiu'), 'encerrar manual mostra a desistência');
+assert.ok(finalVerdict(50, true).includes('regular'), 'desistência mantém a cor/veredito da nota');
+// eventos do player do YouTube: 0 = vídeo acabou (encerra e dá a nota)
+assert.strictEqual(parseYouTubePlayerMessage(JSON.stringify({ event: 'onStateChange', info: 0 })), 0);
+assert.strictEqual(parseYouTubePlayerMessage({ event: 'onStateChange', info: 1 }), 1);
+assert.strictEqual(parseYouTubePlayerMessage({ event: 'infoDelivery', info: { playerState: 0 } }), 0);
+assert.strictEqual(parseYouTubePlayerMessage({ event: 'infoDelivery', info: { playerState: 2 } }), 2);
+assert.strictEqual(parseYouTubePlayerMessage('não é json'), null);
+assert.strictEqual(parseYouTubePlayerMessage({ event: 'onReady' }), null);
+assert.strictEqual(parseYouTubePlayerMessage(null), null);
 assert.strictEqual(finalScore([90, 92, 88, 91, 89, 90]), 90);
 assert.strictEqual(finalScore([90, 92]), null, 'poucas amostras = sem nota');
 
@@ -153,4 +176,4 @@ const hosts = invidiousHostsFromDiscovery([
 ]);
 assert.deepStrictEqual(hosts, ['https://a.example'], 'só instância https com API+CORS e no ar');
 
-console.log('Todos os testes passaram ✔ (código/PIN, links, detector preciso + tracker, pontuação, identidade/reconexão e busca)');
+console.log('Todos os testes passaram ✔ (código/PIN, links, detector preciso + tracker, quatro cores, fim do vídeo/desistência, identidade/reconexão e busca)');
