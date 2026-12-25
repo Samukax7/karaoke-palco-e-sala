@@ -475,7 +475,39 @@ function invidiousHostsFromDiscovery(json) {
   return json.filter(([, info]) => info && info.api && info.cors && info.type === 'https' && info.uri && !(info.monitor && info.monitor.down))
     .map(([, info]) => String(info.uri).replace(/\/$/, ''));
 }
-if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery };
+/* ---------- modo leve (TV Box / TV fraca) ----------
+   Detecta aparelho fraco pra cortar o que pesa: blur/sombras/gradientes
+   sobre o vídeo, canvas grande redesenhado a cada quadro, FFT a cada
+   100ms e rajada de buscas em paralelo. O usuário pode forçar ligar ou
+   desligar pelo botão (fica salvo); sem escolha salva, vale o automático.
+   Pontuação e regras NÃO mudam — só a frequência/resolução da medição. */
+function detectLiteMode(env = {}) {
+  const ua = String(env.userAgent || '').toLowerCase();
+  const tvUa = /(smart-?tv|tizen|webos|web0s|android tv|google tv|tv box|bravia|fire ?tv|aft[a-z0-9]|chromecast|nettv|viera|aquos|hisense|roku|appletv|crkey|mibox|shield android tv)/.test(ua);
+  if (tvUa) return true;
+  if (env.saveData) return true;
+  if (typeof env.deviceMemory === 'number' && env.deviceMemory > 0 && env.deviceMemory <= 2) return true;
+  if (typeof env.hardwareConcurrency === 'number' && env.hardwareConcurrency > 0 && env.hardwareConcurrency <= 2) return true;
+  return false;
+}
+function liteProfile(lite) {
+  return lite
+    ? { lite: true, scopeWidth: 480, scopeHeight: 80, scopeFps: 5, wavePoints: 64,
+        micIntervalMs: 160, fftSize: 2048, fitEveryFrames: 4, pingMs: 20000,
+        sweepMs: 30000, searchParallel: 3, needleStepDeg: 3 }
+    : { lite: false, scopeWidth: 880, scopeHeight: 130, scopeFps: 10, wavePoints: 128,
+        micIntervalMs: 100, fftSize: 4096, fitEveryFrames: 2, pingMs: 10000,
+        sweepMs: 15000, searchParallel: 9, needleStepDeg: 1.2 };
+}
+const MAX_HISTORY = 20; // histórico/ranking não crescem sem limite na memória nem no broadcast
+function trimRoom(room) {
+  if (!room) return room;
+  if (Array.isArray(room.history) && room.history.length > MAX_HISTORY)
+    room.history = room.history.slice(-MAX_HISTORY);
+  if (Array.isArray(room.queue) && room.queue.length > 50) room.queue = room.queue.slice(0, 50);
+  return room;
+}
+if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery, detectLiteMode, liteProfile, trimRoom, MAX_HISTORY };
 
 /* ---------- estado ---------- */
 let mode = null;              // 'stage' | 'client'
@@ -492,6 +524,8 @@ let phoneCombo = createComboTracker(); let phoneLastAt = 0;
 let rockMeter = createRockMeter(); let rockLastAt = 0; // medidor GH3 do palco
 let micStream = null, micCtx = null, micTimer = null, prevMidi = null;
 let lastMicAt = 0;
+let liteMode = false, perf = liteProfile(false);
+let lastScopeDrawAt = 0, lastNeedleAngle = null, lastMeterClass = '', lastMeterLabel = '';
 
 function freshRoom(code) {
   return { code, people: [], queue: [], current: null, history: [], mic: null, ranking: {}, champion: null };
@@ -500,7 +534,34 @@ async function sha(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
-const LS_IDENTITY = 'karaoke.identity.v1', LS_SESSION = 'karaoke.session.v1', LS_SEARCH_SRC = 'karaoke.searchSource.v1';
+const LS_IDENTITY = 'karaoke.identity.v1', LS_SESSION = 'karaoke.session.v1', LS_SEARCH_SRC = 'karaoke.searchSource.v1', LS_LITE = 'karaoke.liteMode.v1';
+function resolveLiteMode() {
+  try {
+    const saved = localStorage.getItem(LS_LITE);
+    if (saved === 'on') return true;
+    if (saved === 'off') return false;
+  } catch (e) {}
+  return detectLiteMode({
+    userAgent: navigator.userAgent,
+    hardwareConcurrency: navigator.hardwareConcurrency,
+    deviceMemory: navigator.deviceMemory,
+    saveData: !!(navigator.connection && navigator.connection.saveData)
+  });
+}
+function applyLiteMode() {
+  liteMode = resolveLiteMode(); perf = liteProfile(liteMode);
+  document.body.classList.toggle('lite', liteMode);
+  const cv = $('scope');
+  if (cv) { cv.width = perf.scopeWidth; cv.height = perf.scopeHeight; }
+  for (const id of ['btn-lite-home', 'btn-lite-stage']) {
+    const b = $(id); if (b) b.textContent = liteMode ? '🍃 Modo leve: ligado' : '🍃 Modo leve: desligado';
+  }
+  lastScopeDrawAt = 0; lastNeedleAngle = null;
+}
+function toggleLiteMode() {
+  try { localStorage.setItem(LS_LITE, liteMode ? 'off' : 'on'); } catch (e) {}
+  applyLiteMode(); drawScope(null);
+}
 function loadIdentity() {
   try {
     const saved = JSON.parse(localStorage.getItem(LS_IDENTITY) || 'null');
@@ -565,13 +626,12 @@ function render() {
     $('stage-code').textContent = room.code;
     $('stage-pin').textContent = pinShown && pin ? pin : '••••';
     $('stage-count').textContent = count;
-    $('queue').innerHTML = queueHtml(room.queue);
     $('queue-count').textContent = room.queue.length;
-    $('queue-empty').style.display = room.queue.length ? 'none' : '';
-    $('people').innerHTML = room.people.map(p => `<li>${p.stage ? '🎬' : '🙋'} ${esc(p.name)}${p.connected === false ? ' <span class="small">(reconectando…)</span>' : ''}</li>`).join('');
-    $('history').innerHTML = room.history.slice(-8).reverse().map(h =>
-      `<li><span class="who">${esc(h.by)}</span> — ${esc(h.title)}<br><b>${h.score == null ? 'sem nota' : h.score + ' / 100'}</b>${h.breakdown ? ` <span class="small">(afinação ${h.breakdown.tuning}/70 · presença ${h.breakdown.presence}/30${h.breakdown.maxCombo > 1 ? ' · combo x' + h.breakdown.maxCombo : ''})</span>` : ''}</li>`).join('') || '<li class="small">Nenhuma nota ainda.</li>';
-    renderRanking();
+    // Listas do painel lateral só são montadas com o painel aberto: em TV
+    // fraca, remontar fila/pessoas/histórico/ranking a cada broadcast
+    // (escondidos atrás do vídeo) é trabalho jogado fora.
+    const drawer = $('stage-drawer');
+    if (drawer && drawer.classList.contains('open')) renderStageLists();
     $('now-singing').textContent = room.current ? `🎤 ${room.current.by} — ${room.current.title}` : 'Palco livre';
     $('next-up').textContent = room.queue[0] ? `Próximo: ${room.queue[0].by} — ${room.queue[0].title}` : '';
     $('btn-call').disabled = !!room.current || !room.queue.length;
@@ -594,6 +654,15 @@ function render() {
       : '<li class="small">Ninguém pontuou ainda. Canta uma pra abrir o placar!</li>';
     $('client-rank-pos').textContent = myPos >= 0 ? `🏆 Você está em ${myPos + 1}º no ranking da noite (${rank[myPos].total} pontos)` : '';
   }
+}
+function renderStageLists() {
+  if (!room || mode !== 'stage') return;
+  $('queue').innerHTML = queueHtml(room.queue);
+  $('queue-empty').style.display = room.queue.length ? 'none' : '';
+  $('people').innerHTML = room.people.map(p => `<li>${p.stage ? '🎬' : '🙋'} ${esc(p.name)}${p.connected === false ? ' <span class="small">(reconectando…)</span>' : ''}</li>`).join('');
+  $('history').innerHTML = room.history.slice(-8).reverse().map(h =>
+    `<li><span class="who">${esc(h.by)}</span> — ${esc(h.title)}<br><b>${h.score == null ? 'sem nota' : h.score + ' / 100'}</b>${h.breakdown ? ` <span class="small">(afinação ${h.breakdown.tuning}/70 · presença ${h.breakdown.presence}/30${h.breakdown.maxCombo > 1 ? ' · combo x' + h.breakdown.maxCombo : ''})</span>` : ''}</li>`).join('') || '<li class="small">Nenhuma nota ainda.</li>';
+  renderRanking();
 }
 function rankingHtml() {
   const rank = rankingList(room);
@@ -624,22 +693,36 @@ function setScore(score, note, combo) {
   rockLastAt = now;
   const m = rockMeter.push(typeof score === 'number' ? score : null, dt);
   const meter = $('rock-meter'), needle = $('rock-needle'), label = $('score-label');
-  if (meter) meter.className = 'rock-meter zone-' + m.zone + (m.cyan ? ' cyan-lit' : '');
-  if (needle) needle.setAttribute('transform', `rotate(${m.angle.toFixed(1)} 100 92)`);
+  const cls = 'rock-meter zone-' + m.zone + (m.cyan ? ' cyan-lit' : '');
+  if (meter && cls !== lastMeterClass) { meter.className = cls; lastMeterClass = cls; }
+  // Agulha só mexe no DOM se andou de verdade (em TV fraca, cada repaint
+  // do SVG sobre o vídeo custa); o estado interno continua exato.
+  if (needle && (lastNeedleAngle == null || Math.abs(m.angle - lastNeedleAngle) >= perf.needleStepDeg)) {
+    needle.setAttribute('transform', `rotate(${m.angle.toFixed(1)} 100 92)`);
+    lastNeedleAngle = m.angle;
+  }
   if (!label) return;
-  if (score == null) { label.textContent = combo > 1 ? `🔥 combo x${combo} — canta pra manter!` : 'medidor de afinação'; return; }
-  label.textContent = (note ? 'nota ' + note + ' · ' : '') + scoreVerdict(score)
-    + (m.cyan ? ' · 💎 30s no verde!' : '')
-    + (combo > 1 ? ` · 🔥 combo x${combo}` : '');
+  const text = score == null
+    ? (combo > 1 ? `🔥 combo x${combo} — canta pra manter!` : 'medidor de afinação')
+    : (note ? 'nota ' + note + ' · ' : '') + scoreVerdict(score)
+      + (m.cyan ? ' · 💎 30s no verde!' : '')
+      + (combo > 1 ? ` · 🔥 combo x${combo}` : '');
+  if (text !== lastMeterLabel) { label.textContent = text; lastMeterLabel = text; }
 }
 function resetRockMeter() { rockMeter = createRockMeter(); rockLastAt = 0; setScore(null); }
 function drawScope(wave, score) {
+  const nowMs = Date.now();
+  if (wave && nowMs - lastScopeDrawAt < 1000 / perf.scopeFps) return; // fps do osciloscópio
+  if (typeof document !== 'undefined' && document.hidden && wave) return;
+  lastScopeDrawAt = nowMs;
   const cv = $('scope'), ctx = cv.getContext('2d');
   ctx.clearRect(0, 0, cv.width, cv.height);
   ctx.strokeStyle = '#3b1d6e'; ctx.beginPath(); ctx.moveTo(0, cv.height / 2); ctx.lineTo(cv.width, cv.height / 2); ctx.stroke();
   if (!wave || !wave.length) return;
   ctx.strokeStyle = score == null ? '#a855f7' : ({ cyan: '#22d3ee', green: '#22c55e', yellow: '#facc15', red: '#ef4444' })[scoreColor(score)];
-  ctx.lineWidth = 3; ctx.shadowColor = ctx.strokeStyle; ctx.shadowBlur = 12;
+  ctx.lineWidth = liteMode ? 2 : 3;
+  // shadowBlur em canvas é dos efeitos mais caros em GPU fraca: fora no leve.
+  ctx.shadowColor = ctx.strokeStyle; ctx.shadowBlur = liteMode ? 0 : 12;
   ctx.lineJoin = 'round'; ctx.lineCap = 'round';
   const pts = wave.map((v, i) => [i / (wave.length - 1) * cv.width, cv.height / 2 + v * cv.height * 0.48]);
   ctx.beginPath();
@@ -654,6 +737,7 @@ function drawScope(wave, score) {
 
 /* ---------- palco (host) ---------- */
 function broadcast() {
+  trimRoom(room);
   const state = { type: 'state', room, pinHash };
   for (const c of conns.values()) if (c.open) c.send(state);
   render();
@@ -675,7 +759,7 @@ function startStage(code, roomPin, takeover) {
     upsertPerson(peer.id, 'Palco', true);
     saveSession({ mode: 'stage', code, pin });
     if (sweepTimer) clearInterval(sweepTimer);
-    sweepTimer = setInterval(() => { if (mode === 'stage' && room && purgeGhosts(room)) broadcast(); }, 15000);
+    sweepTimer = setInterval(() => { if (mode === 'stage' && room && purgeGhosts(room)) broadcast(); }, perf.sweepMs);
     show('stage'); render();
     msg('stage-msg', takeover ? 'Palco retomado nesta tela. 🎬' : `Sala criada! Código <b>${code}</b> e PIN <b>${pin}</b> — guarda o PIN pra retomar o palco em outro aparelho.`, true, takeover ? {} : { persistent: true });
   });
@@ -754,7 +838,7 @@ function tryTakeover(code, roomPin) {
         settled = true; clearTimeout(timer); tmp.destroy();
         setTimeout(() => { // espera o palco antigo liberar o ID
           startStage(code, roomPin, false);
-          const iv = setInterval(() => { if (peer && peer.open) { room = data.room; upsertPerson(peer.id, 'Palco', true); broadcast(); clearInterval(iv); } }, 300);
+          const iv = setInterval(() => { if (peer && peer.open) { room = trimRoom(data.room); upsertPerson(peer.id, 'Palco', true); broadcast(); clearInterval(iv); } }, 300);
         }, 1200);
       } else if (data.type === 'takeover-denied') {
         settled = true; clearTimeout(timer); tmp.destroy(); cleanup(); show('home');
@@ -784,11 +868,11 @@ function connectToStage(code, name) {
     show('client');
     stageConn.send({ type: 'join', name, clientId: myId });
     if (pingTimer) clearInterval(pingTimer);
-    pingTimer = setInterval(() => sendToStage({ type: 'ping', clientId: myId }), 10000);
+    pingTimer = setInterval(() => sendToStage({ type: 'ping', clientId: myId }), perf.pingMs);
     msg('client-msg', `Você entrou na festa <b>${code}</b>! 🎉`, true);
   });
   stageConn.on('data', data => {
-    if (data.type === 'state') { room = data.room; render(); }
+    if (data.type === 'state') { room = trimRoom(data.room); render(); }
     else if (data.type === 'joined') msg('client-msg', data.returning ? 'Você voltou pra festa — mesmo lugar, sem duplicar. 🎉' : `Você entrou na festa <b>${code}</b>! 🎉`, true);
     else if (data.type === 'full') msg('client-msg', 'A sala já está cheia (10 pessoas). Espera alguém sair.', false, { persistent: true });
   });
@@ -815,7 +899,7 @@ function playCurrent() {
   const iframe = document.createElement('iframe');
   iframe.id = 'yt-player';
   iframe.dataset.token = String(token);
-  iframe.src = `https://www.youtube.com/embed/${room.current.videoId}?autoplay=1&rel=0&enablejsapi=1&origin=${encodeURIComponent(location.origin)}`;
+  iframe.src = `https://www.youtube.com/embed/${room.current.videoId}?autoplay=1&rel=0&playsinline=1&iv_load_policy=3&enablejsapi=1&origin=${encodeURIComponent(location.origin)}`;
   iframe.allow = 'autoplay; encrypted-media; fullscreen; picture-in-picture';
   iframe.allowFullscreen = true;
   // Handshake da IFrame API: sem o "listening", o embed não manda os
@@ -828,9 +912,9 @@ function playCurrent() {
     // vídeo pode passar batido.
     let tries = 0;
     const iv = setInterval(() => {
-      if (++tries > 10 || token !== playerToken || !room || !room.current) { clearInterval(iv); return; }
+      if (++tries > (liteMode ? 5 : 10) || token !== playerToken || !room || !room.current) { clearInterval(iv); return; }
       hello();
-    }, 1000);
+    }, liteMode ? 2000 : 1000);
   };
   box.appendChild(iframe);
 }
@@ -881,7 +965,7 @@ function finishCurrent(withScore, reason = 'gave-up') {
   const breakdown = withScore ? songScorer.finish(Date.now(), songDuration) : null;
   const score = breakdown ? breakdown.total : null;
   const entry = { ...room.current, score, breakdown };
-  room.history.push(entry);
+  room.history.push(entry); trimRoom(room);
   if (score != null) updateRanking(room, entry);
   msg('stage-msg', score == null
     ? (gaveUp
@@ -963,10 +1047,13 @@ async function searchYouTube(query) {
   const attemptsFor = hosts => hosts.map(h => PIPED_HOSTS.includes(h) ? searchViaPiped(h, q) : searchViaInvidious(h, q));
   const rounds = [];
   if (remembered && remembered !== '/api/search') rounds.push(attemptsFor([remembered]));
+  // No modo leve, nada de rajada de 9 buscas simultâneas numa TV fraca:
+  // poucas tentativas por rodada, as outras só se as primeiras falharem.
+  const par = perf.searchParallel;
   rounds.push([searchViaServerless(q),
-    ...attemptsFor(PIPED_HOSTS.slice(0, 5)),
-    ...attemptsFor(invidious.slice(0, 3))]);
-  rounds.push(attemptsFor([...PIPED_HOSTS.slice(5), ...invidious.slice(3)]));
+    ...attemptsFor(PIPED_HOSTS.slice(0, Math.max(1, par - 2))),
+    ...attemptsFor(invidious.slice(0, 1))]);
+  rounds.push(attemptsFor([...PIPED_HOSTS.slice(Math.max(1, par - 2)), ...invidious.slice(1)]));
   for (const round of rounds) {
     if (!round.length) continue;
     try {
@@ -990,7 +1077,7 @@ async function doSearch(which) {
   for (const r of results) {
     const b = document.createElement('button');
     b.className = 'result';
-    b.innerHTML = `<img src="${esc(r.thumb)}" alt=""><span>${esc(r.title)}<small>${esc(r.channel || '')}</small></span>`;
+    b.innerHTML = `<img loading="lazy" decoding="async" src="${esc(r.thumb)}" alt=""><span>${esc(r.title)}<small>${esc(r.channel || '')}</small></span>`;
     b.onclick = () => { requestSong({ title: r.title, videoId: r.videoId }); box.innerHTML = ''; input.value = ''; };
     box.appendChild(b);
   }
@@ -1019,22 +1106,30 @@ async function toggleMic(statusEl, onFrame) {
   micCtx = new (window.AudioContext || window.webkitAudioContext)();
   await micCtx.resume();
   const src = micCtx.createMediaStreamSource(micStream);
-  const analyser = micCtx.createAnalyser(); analyser.fftSize = 4096; // janela maior = nota grave mais precisa
+  const analyser = micCtx.createAnalyser(); analyser.fftSize = perf.fftSize; // 4096 normal (grave preciso); 2048 no leve
   src.connect(analyser);
   const buf = new Float32Array(analyser.fftSize);
   const tracker = createPitchTracker(3);
   $(statusEl).textContent = 'Microfone ligado 🎙 — canta!';
+  let frameNo = 0, cachedFit = null;
   micTimer = setInterval(() => {
+    if (document.hidden) return; // aba/TV em segundo plano não processa áudio à toa
+    frameNo++;
     analyser.getFloatTimeDomainData(buf);
     const raw = detectPitch(buf, micCtx.sampleRate);
-    if (raw) raw.fit = arrangementFit(buf, micCtx.sampleRate, raw.freq);
+    // FFT do encaixe com o arranjo é a parte pesada: recalcula só a cada
+    // N quadros e reusa o último valor (a regra de pontuação é a mesma).
+    if (raw) {
+      if (frameNo % perf.fitEveryFrames === 1) cachedFit = arrangementFit(buf, micCtx.sampleRate, raw.freq);
+      raw.fit = cachedFit;
+    } else cachedFit = null;
     const det = tracker.push(raw);
     // onda fiel: 128 pontos com o pico de cada fatia, normalizada pelo pico
     // da janela (sem achatar nem estourar), preservando o desenho da voz.
     let peak = 0; for (let i = 0; i < buf.length; i++) peak = Math.max(peak, Math.abs(buf[i]));
     const gain = peak > 0.02 ? Math.min(6, 0.9 / peak) : 3;
-    const wave = [], slice = Math.floor(buf.length / 128);
-    for (let i = 0; i < 128; i++) {
+    const wave = [], slice = Math.floor(buf.length / perf.wavePoints);
+    for (let i = 0; i < perf.wavePoints; i++) {
       let v = 0;
       for (let j = 0; j < slice; j++) { const s = buf[i * slice + j]; if (Math.abs(s) > Math.abs(v)) v = s; }
       wave.push(Math.max(-1, Math.min(1, v * gain)));
@@ -1042,7 +1137,7 @@ async function toggleMic(statusEl, onFrame) {
     if (!det) { onFrame(null, wave); return; }
     const f = frameScore(det, prevMidi); prevMidi = f.midi;
     onFrame(f, wave);
-  }, 100);
+  }, perf.micIntervalMs);
   return true;
 }
 function stopMic() {
@@ -1144,11 +1239,13 @@ if (typeof document !== 'undefined') {
     const opening = !drawer.classList.contains('open') || drawer.dataset.target !== targetId;
     drawer.dataset.target = targetId;
     setDrawer(opening);
-    if (opening) $(targetId).scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (opening) { renderStageLists(); $(targetId).scrollIntoView({ behavior: liteMode ? 'auto' : 'smooth', block: 'start' }); }
   };
   $('btn-drawer-search').onclick = () => toggleDrawer('drawer-search');
   $('btn-drawer-queue').onclick = () => toggleDrawer('drawer-queue');
   $('btn-drawer-close').onclick = () => setDrawer(false);
+  applyLiteMode();
+  for (const id of ['btn-lite-home', 'btn-lite-stage']) { const b = $(id); if (b) b.onclick = toggleLiteMode; }
   renderResume();
   drawScope(null);
 }

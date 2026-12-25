@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('assert');
-const { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery } = require('./app.js');
+const { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery, detectLiteMode, liteProfile, trimRoom, MAX_HISTORY } = require('./app.js');
 
 // código e PIN
 assert.strictEqual(makeCode(() => 0).length, 4);
@@ -353,4 +353,29 @@ function mix(voiceFreq, chordFreqs, n = 4096, sr = 48000) {
 assert.deepStrictEqual(parseYouTubePlayerInfo({ event: 'infoDelivery', info: { playerState: 1, currentTime: 12.5, duration: 213 } }),
   { state: 1, currentTime: 12.5, duration: 213 });
 
-console.log('Todos os testes passaram ✔ (código/PIN, links, detector preciso + tracker, quatro cores, fim do vídeo/desistência, identidade/reconexão, busca e pontuação justa 70/30 presença por janelas+perdão, rock meter GH3, multiplicador do campeão, combo+ranking+encaixe)');
+
+// modo leve: TV Box/TV fraca detectada; aparelho forte fica no normal
+assert.strictEqual(detectLiteMode({ userAgent: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0)' }), true);
+assert.strictEqual(detectLiteMode({ userAgent: 'Mozilla/5.0 (Linux; Android 11; AFTKA Build) AppleWebKit' }), true);
+assert.strictEqual(detectLiteMode({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/120', hardwareConcurrency: 8, deviceMemory: 8 }), false);
+assert.strictEqual(detectLiteMode({ userAgent: 'Chrome', hardwareConcurrency: 2 }), true);
+assert.strictEqual(detectLiteMode({ userAgent: 'Chrome', deviceMemory: 1 }), true);
+assert.strictEqual(detectLiteMode({ userAgent: 'Chrome', saveData: true }), true);
+assert.strictEqual(detectLiteMode({}), false);
+{
+  const lite = liteProfile(true), normal = liteProfile(false);
+  assert.ok(lite.scopeWidth < normal.scopeWidth && lite.scopeFps < normal.scopeFps, 'osciloscópio menor e mais lento no leve');
+  assert.ok(lite.fftSize < normal.fftSize && lite.micIntervalMs > normal.micIntervalMs, 'áudio mais leve');
+  assert.ok(lite.fitEveryFrames > normal.fitEveryFrames && lite.searchParallel < normal.searchParallel, 'FFT e busca com menos rajada');
+  assert.ok(lite.pingMs > normal.pingMs && lite.sweepMs > normal.sweepMs, 'timers mais espaçados');
+}
+// histórico/fila com teto: memória e broadcast não crescem sem limite
+{
+  const room = { history: Array.from({length: 100}, (_, i) => ({ score: i })), queue: Array.from({length: 80}, (_, i) => i) };
+  trimRoom(room);
+  assert.strictEqual(room.history.length, MAX_HISTORY);
+  assert.strictEqual(room.history[room.history.length - 1].score, 99, 'mantém as notas mais recentes');
+  assert.strictEqual(room.queue.length, 50);
+}
+
+console.log('Todos os testes passaram ✔ (código/PIN, links, detector preciso + tracker, quatro cores, fim do vídeo/desistência, identidade/reconexão, busca e pontuação justa 70/30 presença por janelas+perdão, rock meter GH3, multiplicador do campeão, combo+ranking+encaixe, modo leve TV fraca)');

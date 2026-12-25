@@ -165,3 +165,14 @@ microfone sem HTTPS. O teste completo de microfone é no link hospedado.
   costuma ser bloqueado — por isso o celular de quem canta é o microfone.
 - A sinalização usa o **servidor público do PeerJS** (grátis). Se ele cair,
   salas novas não abrem até voltar; quem já está conectado continua.
+
+- **Modo leve (TV Box/TV fraca):** liga sozinho quando detecta TV no
+  navegador, pouca memória/CPU ou economia de dados — e dá pra forçar
+  ligar/desligar no botão 🍃 Modo leve (tela inicial e palco; a escolha fica
+  salva). No leve: sem blur/sombras/gradientes sobre o vídeo, sem animações,
+  osciloscópio menor a 5 fps (normal: 10), microfone medido a cada 160ms com
+  janela menor e FFT do encaixe recalculada a cada 4 quadros (normal: 100ms,
+  janela maior, a cada 2), busca com poucas tentativas por rodada, listas do
+  painel só montadas com o painel aberto e histórico limitado às últimas 20
+  notas. As regras de pontuação são as mesmas; em TV, o ideal continua sendo
+  o celular de quem canta como microfone, pra TV só exibir.
