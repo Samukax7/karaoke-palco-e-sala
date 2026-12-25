@@ -44,7 +44,8 @@ microfone liberado pelo navegador.
   liderança reseta o selo. É **prestígio/sequência: não mexe nos pontos**,
   pra não quebrar a justiça da pontuação.
 - **Sala com cadastro:** criar o palco gera **código da sala + PIN**. Com
-  código + PIN, qualquer aparelho retoma o mesmo palco (mesma fila).
+  código + PIN, qualquer aparelho retoma o mesmo palco (mesma fila) — o PIN
+  é provado por desafio-resposta e nunca trafega (ver Segurança abaixo).
 - **Clientes (até 10):** entram pelo celular só com o código, buscam a música
   no YouTube dentro do app (a busca já procura a versão karaokê — ninguém
   precisa caçar link; colar link é só uma alternativa discreta), pedem pra
@@ -88,6 +89,29 @@ várias rotas + descoberta ao vivo reduz muito a chance de ficar sem busca,
 mas não é uma API oficial: se um dia todas caírem juntas, o caminho garantido
 continua sendo colar o link (ou hospedar na Vercel, onde a função própria de
 busca entra como mais uma rota).
+
+## Segurança (o que foi endurecido)
+
+- **O PIN e o hash dele nunca saem do palco.** Nem no estado enviado aos
+  clientes, nem na resposta de takeover. Quem quer assumir o palco recebe um
+  **nonce de uso único** (desafio) e devolve uma prova calculada a partir do
+  PIN + nonce: a prova capturada não serve pra outro desafio, e adivinhar o
+  PIN tem que ser online, com limite de tentativas (falhas demais pausam
+  novos desafios por um tempo). PIN de 4 números é cadeado de festa, não de
+  banco — mas ninguém mais pega a chave pronta só por estar na sala.
+- **Clientes não recebem a identidade de ninguém.** O estado da sala é
+  montado por destinatário, sem `clientId`/ID de conexão dos outros — só uma
+  marca de "isso é teu" nos próprios pedidos/ranking. Sem isso, um
+  participante poderia se passar pelo cantor ou voltar como outra pessoa.
+- **O palco valida tudo que recebe:** pedido de música e microfone só são
+  aceitos da conexão que entrou na sala (microfone, só da conexão do cantor
+  atual — o `byId` declarado na mensagem é ignorado), textos e números têm
+  teto/clamp (título, nome, nota 0–100, onda), `videoId` precisa ter formato
+  válido, a identidade reservada do palco (`stage:…`) não pode ser
+  reivindicada por convidado, e há **limite de taxa por conexão** pra ninguém
+  inundar o palco. Mensagem inválida é ignorada sem derrubar a sala. O
+  cliente também sanitiza o estado que recebe, então um palco falso não
+  injeta HTML nem números malucos na tela de ninguém.
 
 ## Hospedar na Vercel (recomendado, grátis)
 
@@ -157,6 +181,18 @@ microfone sem HTTPS. O teste completo de microfone é no link hospedado.
   navegador — em aparelho compartilhado, usa "Esquecer esta sala" ao sair.
 - **Vídeos com incorporação bloqueada** pelo dono não tocam embutidos; nesse
   caso, escolhe outra versão da música na busca.
+- **Palco caído não tem autoridade pra validar ninguém.** Se o aparelho do
+  palco fechar de vez, não há servidor pra dizer quem é o palco legítimo:
+  quem souber o **código da sala** pode reivindicar o palco primeiro (com
+  qualquer PIN novo) e os clientes reconectam nele automaticamente. Ou seja,
+  na prática o código é o segredo da festa — trata ele como senha: não posta
+  em público, e se suspeitar que vazou, cria uma sala nova com código novo.
+  Um palco falso também recebe o nome/identidade de quem reconectar nele
+  (a identidade é um ID guardado no navegador, tipo uma chave de retorno:
+  quem tiver esse ID volta como aquela pessoa). Pra festa entre conhecidos
+  esse risco é aceitável; pra evento público/aberto, não é a ferramenta.
+  A sinalização do PeerJS e o WebRTC também expõem metadados de conexão
+  (inclusive IP) entre os aparelhos, como em qualquer chamada P2P.
 - **Sala vive no palco.** Se o aparelho do palco fechar, os clientes tentam
   reconectar no mesmo código; retomando o palco com código + PIN em outro
   aparelho, a fila volta se ainda houver gente conectada. Se todo mundo sair,

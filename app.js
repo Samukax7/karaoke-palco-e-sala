@@ -428,7 +428,11 @@ function updateRanking(room, entry) {
 }
 function championMult(room) {
   const leader = rankingList(room)[0];
-  if (!leader || !room.champion || room.champion.byId !== leader.byId) return 0;
+  if (!leader || !room.champion) return 0;
+  // No palco o campeão é identificado pelo byId; no cliente o estado público
+  // não traz IDs, então o palco marca forLeader já calculado.
+  if (room.champion.forLeader === true) return room.champion.mult || 0;
+  if (!leader.byId || room.champion.byId !== leader.byId) return 0;
   return room.champion.mult || 0;
 }
 function rankingList(room) {
@@ -507,7 +511,214 @@ function trimRoom(room) {
   if (Array.isArray(room.queue) && room.queue.length > 50) room.queue = room.queue.slice(0, 50);
   return room;
 }
-if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery, detectLiteMode, liteProfile, trimRoom, MAX_HISTORY };
+/* ---------- segurança: o que sai do palco e o que ele aceita ----------
+   O hash do PIN NUNCA sai do palco: nem no broadcast pros clientes, nem na
+   resposta de takeover. Quem quer assumir o palco prova que sabe o PIN por
+   desafio-resposta: o palco manda um nonce de uso único e o candidato devolve
+   sha256(nonce + hashDoPin) — a prova capturada não serve pra outro nonce, e
+   o hash em si nunca trafega. Os clientes também não recebem a identidade
+   (clientId) nem o ID de conexão de ninguém: o estado público é montado por
+   destinatário, com só uma flag "mine" no que é da própria pessoa. Sem isso,
+   um participante poderia se passar pelo cantor (mic) ou voltar como outra
+   pessoa. E tudo que o cliente manda é validado/limitado no palco: pedido e
+   mic só da conexão que entrou na sala (mic só da conexão do cantor atual),
+   textos e números com teto, e limite de taxa por conexão. */
+const MAX_NAME_LEN = 24, MAX_TITLE_LEN = 120, MAX_WAVE_POINTS = 128, MAX_QUEUE = 50;
+function isPlainObject(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+function cleanText(value, maxLen) {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+  return cleaned || null;
+}
+function clampNumber(value, min, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.max(min, Math.min(max, value));
+}
+function isValidVideoId(v) { return typeof v === 'string' && /^[A-Za-z0-9_-]{11}$/.test(v); }
+/* clientId é a identidade persistente (UUID ou u-...). O prefixo "stage:" é
+   reservado ao palco: convidado reivindicando esse ID substituiria o palco
+   na lista de pessoas. */
+function isValidClientId(v) {
+  return typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9:_-]{7,79}$/.test(v) && !v.startsWith('stage:');
+}
+function isValidIdentityId(v) { // inclui a identidade interna do palco
+  return isValidClientId(v) || (typeof v === 'string' && /^stage:[A-Za-z0-9]{4,8}$/.test(v));
+}
+function validateJoin(data, fallbackId) {
+  if (!isPlainObject(data)) return null;
+  const clientId = isValidClientId(data.clientId) ? data.clientId
+    : (typeof fallbackId === 'string' && fallbackId ? fallbackId.slice(0, 80) : null);
+  if (!clientId) return null;
+  return { clientId, name: cleanText(data.name, MAX_NAME_LEN) || 'Convidado' };
+}
+/* Pedido de música: só de quem entrou na sala, e "by/byId" vêm da conexão
+   registrada no palco — nunca do que o cliente declara (senão daria pra
+   pedir música no nome de outra pessoa). */
+function validateSongRequest(data, person, queueLength) {
+  if (!isPlainObject(data) || !person) return null;
+  if (typeof queueLength === 'number' && queueLength >= MAX_QUEUE) return null;
+  const title = cleanText(data.title, MAX_TITLE_LEN);
+  if (!title || !isValidVideoId(data.videoId)) return null;
+  return { by: cleanText(person.name, MAX_NAME_LEN) || 'Convidado',
+    byId: person.clientId || person.id, title, videoId: data.videoId };
+}
+/* Frame de microfone: só é aceito da CONEXÃO que entrou com a identidade do
+   cantor atual — o byId declarado na mensagem é ignorado. Valores são
+   clampados (nota 0–100, combo 1–4, onda com no máximo 128 pontos em
+   -1..1); nota fora do formato (string, NaN) rejeita o frame. Silêncio é
+   score null e continua valendo (presença/combo dependem dele). */
+function validateMicFrame(data, person, current) {
+  if (!isPlainObject(data) || !person || !current || !current.byId) return null;
+  const personId = person.clientId || person.id;
+  if (!personId || personId !== current.byId) return null;
+  let score = null;
+  if (data.score != null) {
+    score = clampNumber(data.score, 0, 100);
+    if (score == null) return null;
+    score = Math.round(score);
+  }
+  const comboRaw = clampNumber(data.combo, 1, 4);
+  const wave = Array.isArray(data.wave)
+    ? data.wave.slice(0, MAX_WAVE_POINTS).map(v => { const n = clampNumber(v, -1, 1); return n == null ? 0 : n; })
+    : [];
+  return { score, note: NOTE_NAMES.includes(data.note) ? data.note : null,
+    combo: comboRaw == null ? 1 : Math.round(comboRaw), wave,
+    by: cleanText(person.name, MAX_NAME_LEN) || 'Convidado', byId: personId };
+}
+/* Limite de taxa por chave (conexão + tipo de mensagem): janela deslizante
+   simples. Mic manda ~6–10 frames/s; o teto fica bem acima do uso normal e
+   bem abaixo de inundar o palco (TV fraca agradece). */
+function createRateLimiter() {
+  const hits = new Map();
+  return {
+    allow(key, now, max, windowMs) {
+      const recent = (hits.get(key) || []).filter(t => now - t < windowMs);
+      if (recent.length >= max) { hits.set(key, recent); return false; }
+      recent.push(now); hits.set(key, recent); return true;
+    },
+    forgetPrefix(prefix) { for (const key of [...hits.keys()]) if (key.startsWith(prefix)) hits.delete(key); }
+  };
+}
+/* Tentativas de takeover erradas: PIN tem só 4 números, então adivinhar tem
+   que ser online e devagar. Depois de muitas falhas seguidas, o palco para
+   de emitir desafios por um tempo (o dono espera um pouco e tenta de novo). */
+function createAttemptLimiter(maxFailures, windowMs) {
+  let failures = [];
+  const prune = now => { failures = failures.filter(t => now - t < windowMs); };
+  return {
+    blocked(now) { prune(now); return failures.length >= maxFailures; },
+    recordFailure(now) { prune(now); failures.push(now); return failures.length >= maxFailures; },
+    reset() { failures = []; }
+  };
+}
+function makeNonce() {
+  try {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+  } catch (e) {
+    return Date.now().toString(16) + Math.random().toString(16).slice(2, 18);
+  }
+}
+/* Prova de conhecimento do PIN sem expor o hash: sha256 sobre nonce + hash.
+   sha() é definida mais abaixo (WebCrypto); declaração de função é içada. */
+async function takeoverProof(pinHash, nonce) { return sha('takeover:' + nonce + ':' + pinHash); }
+async function verifyTakeoverProof(pinHash, nonce, proof) {
+  if (!pinHash || typeof nonce !== 'string' || typeof proof !== 'string' || !/^[0-9a-f]{64}$/.test(proof)) return false;
+  const expected = await takeoverProof(pinHash, nonce);
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ proof.charCodeAt(i);
+  return diff === 0;
+}
+function sanitizeBreakdown(b) {
+  if (!isPlainObject(b)) return null;
+  const tuning = clampNumber(b.tuning, 0, 70), presence = clampNumber(b.presence, 0, 30);
+  if (tuning == null || presence == null) return null;
+  const maxCombo = clampNumber(b.maxCombo, 1, 4);
+  return { tuning: Math.round(tuning), presence: Math.round(presence),
+    maxCombo: maxCombo == null ? 1 : Math.round(maxCombo) };
+}
+function sanitizeSongEntry(it, recipientId, preserveIds) {
+  if (!isPlainObject(it) || !isValidVideoId(it.videoId)) return null;
+  const entry = { by: cleanText(it.by, MAX_NAME_LEN) || 'Convidado',
+    title: cleanText(it.title, MAX_TITLE_LEN) || 'Vídeo do YouTube', videoId: it.videoId };
+  if (preserveIds) { if (isValidIdentityId(it.byId)) entry.byId = it.byId; }
+  else entry.mine = recipientId ? it.byId === recipientId : it.mine === true;
+  if ('score' in it) { const s = clampNumber(it.score, 0, 100); entry.score = s == null ? null : Math.round(s); }
+  if ('breakdown' in it) entry.breakdown = sanitizeBreakdown(it.breakdown);
+  return entry;
+}
+/* Estado público da sala, montado por destinatário: sem pinHash, sem PIN,
+   sem clientId/ID de conexão de ninguém — só "mine" no que é da pessoa. */
+function publicRoom(room, recipientId) {
+  const src = isPlainObject(room) ? room : {};
+  const ranking = {};
+  rankingList(src).slice(0, MAX_PEOPLE * 5).forEach((r, i) => {
+    ranking['r' + i] = { name: cleanText(r.name, MAX_NAME_LEN) || 'Convidado',
+      total: Math.round(clampNumber(r.total, 0, 100000) ?? 0),
+      songs: Math.round(clampNumber(r.songs, 0, 1000) ?? 0),
+      best: Math.round(clampNumber(r.best, 0, 100) ?? 0),
+      mine: recipientId ? r.byId === recipientId : r.mine === true };
+  });
+  const leader = rankingList(src)[0] || null;
+  const champ = isPlainObject(src.champion) ? src.champion : null;
+  return {
+    code: cleanText(src.code, 8) || '',
+    people: (Array.isArray(src.people) ? src.people : []).slice(0, MAX_PEOPLE).map(p => ({
+      name: cleanText(p && p.name, MAX_NAME_LEN) || 'Convidado',
+      stage: !!(p && p.stage), connected: !p || p.connected !== false })),
+    queue: (Array.isArray(src.queue) ? src.queue : []).slice(0, MAX_QUEUE)
+      .map(it => sanitizeSongEntry(it, recipientId, false)).filter(Boolean),
+    current: sanitizeSongEntry(src.current, recipientId, false),
+    history: (Array.isArray(src.history) ? src.history : []).slice(-MAX_HISTORY)
+      .map(it => sanitizeSongEntry(it, recipientId, false)).filter(Boolean),
+    ranking,
+    champion: champ ? { name: cleanText(champ.name, MAX_NAME_LEN) || 'Convidado',
+      mult: Math.round(clampNumber(champ.mult, 0, 98) ?? 0),
+      forLeader: champ.forLeader === true || !!(leader && leader.byId && champ.byId === leader.byId) } : null,
+    mic: null
+  };
+}
+function buildStateMessage(room, recipientId) { return { type: 'state', room: publicRoom(room, recipientId) }; }
+/* Estado que CHEGA no cliente (pode vir de um palco falso se o verdadeiro
+   caiu): mesma forma pública, com tudo clampado e qualquer ID removido. */
+function sanitizePublicRoom(input) { return publicRoom(input, null); }
+/* Sala completa transferida no takeover — só pra quem provou o PIN, porque
+   a fila/ranking precisam dos byId pra continuar. Mesmo assim vai sem
+   pinHash/PIN e com tudo validado/limitado. */
+function sanitizeTransferredRoom(input) {
+  const src = isPlainObject(input) ? input : {};
+  const ranking = {};
+  for (const r of Object.values(isPlainObject(src.ranking) ? src.ranking : {}).slice(0, MAX_PEOPLE * 5)) {
+    if (!isPlainObject(r) || !isValidIdentityId(r.byId)) continue;
+    ranking[r.byId] = { byId: r.byId, name: cleanText(r.name, MAX_NAME_LEN) || 'Convidado',
+      total: Math.round(clampNumber(r.total, 0, 100000) ?? 0),
+      songs: Math.round(clampNumber(r.songs, 0, 1000) ?? 0),
+      best: Math.round(clampNumber(r.best, 0, 100) ?? 0) };
+  }
+  const champ = isPlainObject(src.champion) && isValidIdentityId(src.champion.byId) ? src.champion : null;
+  return {
+    code: cleanText(src.code, 8) || '',
+    people: (Array.isArray(src.people) ? src.people : []).slice(0, MAX_PEOPLE)
+      .filter(p => isPlainObject(p) && (isValidIdentityId(p.clientId) || typeof p.id === 'string'))
+      .map(p => ({ id: typeof p.id === 'string' ? p.id.slice(0, 80) : '',
+        clientId: isValidIdentityId(p.clientId) ? p.clientId : undefined,
+        name: cleanText(p.name, MAX_NAME_LEN) || 'Convidado', stage: !!p.stage,
+        connected: p.connected !== false,
+        lastSeen: clampNumber(p.lastSeen, 0, Number.MAX_SAFE_INTEGER) ?? 0 })),
+    queue: (Array.isArray(src.queue) ? src.queue : []).slice(0, MAX_QUEUE)
+      .map(it => sanitizeSongEntry(it, null, true)).filter(Boolean),
+    current: sanitizeSongEntry(src.current, null, true),
+    history: (Array.isArray(src.history) ? src.history : []).slice(-MAX_HISTORY)
+      .map(it => sanitizeSongEntry(it, null, true)).filter(Boolean),
+    ranking,
+    champion: champ ? { byId: champ.byId, name: cleanText(champ.name, MAX_NAME_LEN) || 'Convidado',
+      mult: Math.round(clampNumber(champ.mult, 0, 98) ?? 0) } : null,
+    mic: null
+  };
+}
+function buildTakeoverOkMessage(room) { return { type: 'takeover-ok', room: sanitizeTransferredRoom(room) }; }
+if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery, detectLiteMode, liteProfile, trimRoom, MAX_HISTORY, cleanText, clampNumber, isValidVideoId, isValidClientId, validateJoin, validateSongRequest, validateMicFrame, createRateLimiter, createAttemptLimiter, makeNonce, takeoverProof, verifyTakeoverProof, publicRoom, buildStateMessage, sanitizePublicRoom, sanitizeTransferredRoom, buildTakeoverOkMessage, MAX_NAME_LEN, MAX_TITLE_LEN, MAX_WAVE_POINTS, MAX_QUEUE };
 
 /* ---------- estado ---------- */
 let mode = null;              // 'stage' | 'client'
@@ -517,7 +728,10 @@ let myId = null;               // identidade persistente deste navegador
 let sweepTimer = null, pingTimer = null;
 let room = null;              // estado autoritativo no palco; espelho no cliente
 let conns = new Map();        // palco: peerId -> conn
-let pin = null, pinHash = null, pinShown = false;
+let pin = null, pinHash = null, pinShown = false; // pinHash nunca sai do palco
+let connLimiter = createRateLimiter();            // limite de taxa por conexão
+let takeoverChallenges = new Map();               // peerId -> {nonce, expiresAt} (uso único)
+let takeoverAttempts = createAttemptLimiter(10, 10 * 60 * 1000);
 let songScorer = createSongScorer(); // pontuação da música atual (palco)
 let songDuration = 0;         // duração do vídeo (player), pra presença justa
 let phoneCombo = createComboTracker(); let phoneLastAt = 0;
@@ -643,14 +857,14 @@ function render() {
     $('client-now').textContent = room.current ? `🎤 Cantando agora: ${room.current.by} — ${room.current.title}` : 'Palco livre — pede uma música!';
     $('client-next').textContent = room.queue[0] ? `Próximo: ${room.queue[0].by} — ${room.queue[0].title}` : '';
     $('client-queue').innerHTML = queueHtml(room.queue) || '<li class="small">Fila vazia.</li>';
-    const myIdx = room.queue.findIndex(it => it.byId ? it.byId === myId : it.by === myName);
-    $('client-turn').textContent = room.current && (room.current.byId ? room.current.byId === myId : room.current.by === myName) ? '🎤 É a tua vez!'
+    const myIdx = room.queue.findIndex(it => it.mine);
+    $('client-turn').textContent = room.current && room.current.mine ? '🎤 É a tua vez!'
       : myIdx >= 0 ? `Tua vez: faltam ${myIdx + (room.current ? 1 : 0)}` : 'Você ainda não pediu';
     const rank = rankingList(room);
-    const myPos = rank.findIndex(r => r.byId === myId);
+    const myPos = rank.findIndex(r => r.mine);
     const champM = championMult(room);
     $('client-ranking').innerHTML = rank.length
-      ? rank.map((r, i) => `<li>${i === 0 ? '👑' : (i + 1) + '.'} <span class="who">${esc(r.name)}</span>${i === 0 && champM >= 2 ? ` <b class="champ-mult">${champM}X</b>` : ''} — <b>${r.total}</b> <span class="small">(${r.songs} música${r.songs > 1 ? 's' : ''} · melhor ${r.best})</span>${r.byId === myId ? ' <b>(você)</b>' : ''}</li>`).join('')
+      ? rank.map((r, i) => `<li>${i === 0 ? '👑' : (i + 1) + '.'} <span class="who">${esc(r.name)}</span>${i === 0 && champM >= 2 ? ` <b class="champ-mult">${champM}X</b>` : ''} — <b>${r.total}</b> <span class="small">(${r.songs} música${r.songs > 1 ? 's' : ''} · melhor ${r.best})</span>${r.mine ? ' <b>(você)</b>' : ''}</li>`).join('')
       : '<li class="small">Ninguém pontuou ainda. Canta uma pra abrir o placar!</li>';
     $('client-rank-pos').textContent = myPos >= 0 ? `🏆 Você está em ${myPos + 1}º no ranking da noite (${rank[myPos].total} pontos)` : '';
   }
@@ -736,10 +950,16 @@ function drawScope(wave, score) {
 }
 
 /* ---------- palco (host) ---------- */
+function safeSend(conn, data) { try { if (conn && conn.open) conn.send(data); } catch (e) { /* conexão morreu no meio */ } }
 function broadcast() {
   trimRoom(room);
-  const state = { type: 'state', room, pinHash };
-  for (const c of conns.values()) if (c.open) c.send(state);
+  // Estado público montado por destinatário: sem pinHash, sem PIN e sem a
+  // identidade/conexão de ninguém — só a flag "mine" do próprio destinatário.
+  for (const c of conns.values()) {
+    if (!c.open) continue;
+    const person = room.people.find(p => p.id === c.peer);
+    safeSend(c, buildStateMessage(room, person ? (person.clientId || person.id) : null));
+  }
   render();
 }
 function upsertPerson(id, name, stage, clientId) {
@@ -775,6 +995,8 @@ function startStage(code, roomPin, takeover) {
     conn.on('data', data => handleStageData(conn, data));
     conn.on('close', () => {
       if (conns.get(conn.peer) === conn) conns.delete(conn.peer);
+      connLimiter.forgetPrefix(conn.peer + ':');
+      takeoverChallenges.delete(conn.peer);
       // Não apaga a pessoa: ela fica "reconectando" por até 2 min e, ao voltar
       // com a mesma identidade, retoma o lugar e os pedidos sem duplicar.
       if (room) { markOffline(room, conn.peer); broadcast(); }
@@ -782,71 +1004,116 @@ function startStage(code, roomPin, takeover) {
   });
 }
 async function handleStageData(conn, data) {
-  if (!data || !data.type) return;
-  if (data.type === 'join') {
-    const clientId = String(data.clientId || conn.peer).slice(0, 80);
-    const known = room.people.some(p => (p.clientId || p.id) === clientId);
-    if (!known && room.people.filter(p => !p.stage).length >= MAX_PEOPLE - 1) {
-      conn.send({ type: 'full' }); return;
+  // Mensagem inválida é ignorada em silêncio: nunca derruba a sala.
+  if (!room || !isPlainObject(data) || typeof data.type !== 'string') return;
+  const now = Date.now();
+  const person = room.people.find(p => p.id === conn.peer && !p.stage);
+  try {
+    if (data.type === 'mic') {
+      // Mic manda ~6–10 frames/s; teto de 20/s por conexão.
+      if (!connLimiter.allow(conn.peer + ':mic', now, 20, 1000)) return;
+      const frame = validateMicFrame(data, person, room.current);
+      if (!frame) return; // só a conexão do cantor atual pontua/mexe no medidor
+      lastMicAt = now;
+      const combo = songScorer.push(frame.score, now);
+      setScore(frame.score, frame.note, combo);
+      drawScope(frame.wave, frame.score);
+      $('mic-status').textContent = `Microfone: celular de ${frame.by} 🎙`;
+      return;
     }
-    const guestName = String(data.name || 'Convidado').slice(0, 24);
-    const { isNew } = upsertPerson(conn.peer, guestName, false, clientId);
-    stageToast(isNew ? `🙋 <b>${esc(guestName)}</b> entrou na sala!` : `👋 <b>${esc(guestName)}</b> voltou pra sala!`);
-    conn.send({ type: 'joined', clientId, returning: !isNew });
-    broadcast();
-  } else if (data.type === 'ping') {
-    const person = room.people.find(p => p.id === conn.peer);
-    if (person) { person.connected = true; person.lastSeen = Date.now(); }
-  } else if (data.type === 'request') {
-    const person = room.people.find(p => p.id === conn.peer);
-    room.queue.push({ by: person ? person.name : String(data.by || 'Convidado').slice(0, 24),
-      byId: person ? (person.clientId || person.id) : data.byId, title: data.title, videoId: data.videoId });
-    broadcast();
-  } else if (data.type === 'mic') {
-    lastMicAt = Date.now();
-    const isSinger = room.current && (!room.current.byId || !data.byId || room.current.byId === data.byId);
-    let combo = data.combo || 1;
-    if (isSinger) combo = songScorer.push(typeof data.score === 'number' ? data.score : null, Date.now());
-    setScore(typeof data.score === 'number' ? data.score : null, data.note, combo);
-    drawScope(data.wave, typeof data.score === 'number' ? data.score : null);
-    $('mic-status').textContent = `Microfone: celular de ${data.by} 🎙`;
-  } else if (data.type === 'takeover') {
-    // Outro aparelho quer virar palco: só com o PIN certo.
-    if (data.pinHash && data.pinHash === pinHash) {
-      conn.send({ type: 'takeover-ok', room, pinHash });
-      msg('stage-msg', 'Outro aparelho assumiu o palco com o PIN. Esta tela saiu de cena.');
-      setTimeout(() => { cleanup(); show('home'); }, 800);
-    } else conn.send({ type: 'takeover-denied' });
-  }
+    if (data.type === 'takeover-request' || data.type === 'takeover') {
+      // Desafio-resposta: o palco emite um nonce de uso único; o candidato
+      // prova que sabe o PIN sem mandar o hash (nem nada reutilizável).
+      if (!connLimiter.allow(conn.peer + ':takeover', now, 6, 60000)) return;
+      if (data.type === 'takeover-request') {
+        if (takeoverAttempts.blocked(now)) { safeSend(conn, { type: 'takeover-denied' }); return; }
+        const nonce = makeNonce();
+        takeoverChallenges.set(conn.peer, { nonce, expiresAt: now + 30000 });
+        safeSend(conn, { type: 'takeover-challenge', nonce });
+        return;
+      }
+      const challenge = takeoverChallenges.get(conn.peer);
+      takeoverChallenges.delete(conn.peer); // nonce é de uso único, acerte ou erre
+      const ok = challenge && challenge.expiresAt >= now && data.nonce === challenge.nonce
+        && await verifyTakeoverProof(pinHash, challenge.nonce, data.proof);
+      if (ok) {
+        takeoverAttempts.reset();
+        safeSend(conn, buildTakeoverOkMessage(room)); // sala completa, sem pinHash
+        msg('stage-msg', 'Outro aparelho assumiu o palco com o PIN. Esta tela saiu de cena.');
+        setTimeout(() => { cleanup(); show('home'); }, 800);
+      } else {
+        takeoverAttempts.recordFailure(now);
+        safeSend(conn, { type: 'takeover-denied' });
+      }
+      return;
+    }
+    // Demais mensagens: limite geral por conexão.
+    if (!connLimiter.allow(conn.peer + ':msg', now, 60, 10000)) return;
+    if (data.type === 'join') {
+      const join = validateJoin(data, conn.peer);
+      if (!join) return;
+      const known = room.people.some(p => (p.clientId || p.id) === join.clientId);
+      if (!known && room.people.filter(p => !p.stage).length >= MAX_PEOPLE - 1) {
+        safeSend(conn, { type: 'full' }); return;
+      }
+      const { isNew } = upsertPerson(conn.peer, join.name, false, join.clientId);
+      stageToast(isNew ? `🙋 <b>${esc(join.name)}</b> entrou na sala!` : `👋 <b>${esc(join.name)}</b> voltou pra sala!`);
+      safeSend(conn, { type: 'joined', clientId: join.clientId, returning: !isNew });
+      broadcast();
+    } else if (data.type === 'ping') {
+      if (person) { person.connected = true; person.lastSeen = now; }
+    } else if (data.type === 'request') {
+      if (!connLimiter.allow(conn.peer + ':request', now, 20, 60000)) return;
+      const song = validateSongRequest(data, person, room.queue.length);
+      if (!song) return;
+      room.queue.push(song);
+      broadcast();
+    }
+    // tipo desconhecido: ignora
+  } catch (e) { /* mensagem malformada não derruba a sala */ }
 }
 function tryTakeover(code, roomPin) {
-  // Palco antigo ainda online: pede a vez com o PIN. Se ninguém responder,
-  // o palco antigo caiu — assume o ID (a fila volta pelos clientes que reconectarem).
+  // Palco antigo ainda online: pede a vez provando o PIN por desafio-resposta
+  // (o hash do PIN nunca trafega). Se ninguém responder, o palco antigo caiu
+  // — assume o ID da sala e a galera reconecta (ver limitações no README:
+  // sem servidor, quem sabe o código pode reivindicar um palco caído).
   const tmp = new Peer({ debug: 0 });
   let settled = false;
-  tmp.on('open', async () => {
+  const assumeAfterFall = () => {
+    if (settled) return; settled = true;
+    try { tmp.destroy(); } catch (e) {}
+    startStage(code, roomPin, false);
+    msg('stage-msg', 'Palco retomado. Se a galera ainda estiver na sala, ela reconecta sozinha; a fila antiga só volta se alguém ainda estiver conectado.', true);
+  };
+  tmp.on('open', () => {
     const conn = tmp.connect(peerIdFor(code), { reliable: true });
-    const timer = setTimeout(() => {
-      if (settled) return; settled = true;
-      tmp.destroy(); startStage(code, roomPin, false);
-      msg('stage-msg', 'Palco retomado. Se a galera ainda estiver na sala, ela reconecta sozinha; a fila antiga só volta se alguém ainda estiver conectado.', true);
-    }, 4000);
-    conn.on('open', async () => conn.send({ type: 'takeover', pinHash: await sha(code + ':' + roomPin) }));
-    conn.on('data', data => {
-      if (settled) return;
-      if (data.type === 'takeover-ok') {
+    const timer = setTimeout(assumeAfterFall, 4000);
+    conn.on('open', () => conn.send({ type: 'takeover-request' }));
+    conn.on('data', async data => {
+      if (settled || !isPlainObject(data)) return;
+      if (data.type === 'takeover-challenge' && typeof data.nonce === 'string') {
+        const myHash = await sha(code + ':' + roomPin);
+        conn.send({ type: 'takeover', nonce: data.nonce, proof: await takeoverProof(myHash, data.nonce) });
+      } else if (data.type === 'takeover-ok') {
         settled = true; clearTimeout(timer); tmp.destroy();
+        const transferred = sanitizeTransferredRoom(data.room);
         setTimeout(() => { // espera o palco antigo liberar o ID
           startStage(code, roomPin, false);
-          const iv = setInterval(() => { if (peer && peer.open) { room = trimRoom(data.room); upsertPerson(peer.id, 'Palco', true); broadcast(); clearInterval(iv); } }, 300);
+          const iv = setInterval(() => { if (peer && peer.open) { room = trimRoom(transferred); room.people.forEach(p => { if (!p.stage) { p.connected = false; p.lastSeen = Date.now(); } }); upsertPerson(peer.id, 'Palco', true); broadcast(); clearInterval(iv); } }, 300);
         }, 1200);
       } else if (data.type === 'takeover-denied') {
         settled = true; clearTimeout(timer); tmp.destroy(); cleanup(); show('home');
-        msg('home-msg', 'PIN errado pra esse palco. Confere o código e o PIN.', false, { persistent: true });
+        msg('home-msg', 'PIN errado pra esse palco (ou tentativas demais — espera um pouco). Confere o código e o PIN.', false, { persistent: true });
       }
     });
   });
-  tmp.on('error', () => { if (!settled) { settled = true; msg('home-msg', 'Não consegui falar com o palco dessa sala. Confere o código.', false, { persistent: true }); } });
+  tmp.on('error', err => {
+    if (settled) return;
+    // O palco caiu entre a tentativa de assumir o ID e o pedido: assume.
+    if (err && err.type === 'peer-unavailable') { assumeAfterFall(); return; }
+    settled = true;
+    msg('home-msg', 'Não consegui falar com o palco dessa sala. Confere o código.', false, { persistent: true });
+  });
 }
 
 /* ---------- cliente ---------- */
@@ -872,7 +1139,8 @@ function connectToStage(code, name) {
     msg('client-msg', `Você entrou na festa <b>${code}</b>! 🎉`, true);
   });
   stageConn.on('data', data => {
-    if (data.type === 'state') { room = trimRoom(data.room); render(); }
+    if (!isPlainObject(data)) return;
+    if (data.type === 'state') { room = trimRoom(sanitizePublicRoom(data.room)); render(); }
     else if (data.type === 'joined') msg('client-msg', data.returning ? 'Você voltou pra festa — mesmo lugar, sem duplicar. 🎉' : `Você entrou na festa <b>${code}</b>! 🎉`, true);
     else if (data.type === 'full') msg('client-msg', 'A sala já está cheia (10 pessoas). Espera alguém sair.', false, { persistent: true });
   });
@@ -886,8 +1154,15 @@ function sendToStage(data) { if (stageConn && stageConn.open) stageConn.send(dat
 
 /* ---------- fila / player (palco) ---------- */
 function requestSong(song) {
-  if (mode === 'stage') { room.queue.push({ by: 'Palco', byId: 'stage:' + room.code, ...song }); broadcast(); }
-  else { sendToStage({ type: 'request', by: myName, byId: myId, ...song }); msg('client-msg', `Pedido enviado: <b>${esc(song.title)}</b> 🎵`, true); }
+  const title = cleanText(song && song.title, MAX_TITLE_LEN);
+  if (!title || !isValidVideoId(song && song.videoId)) return;
+  if (mode === 'stage') {
+    if (room.queue.length >= MAX_QUEUE) return;
+    room.queue.push({ by: 'Palco', byId: 'stage:' + room.code, title, videoId: song.videoId }); broadcast();
+  } else {
+    sendToStage({ type: 'request', title, videoId: song.videoId });
+    msg('client-msg', `Pedido enviado: <b>${esc(title)}</b> 🎵`, true);
+  }
 }
 let playerToken = 0; // invalida eventos de um vídeo que já saiu de cena
 function playCurrent() {
@@ -1158,6 +1433,7 @@ function cleanup() {
   if (stageConn) try { stageConn.close(); } catch (e) {}
   if (peer) peer.destroy();
   peer = stageConn = room = pin = pinHash = null; mode = null; songScorer = createSongScorer(); songDuration = 0;
+  connLimiter = createRateLimiter(); takeoverChallenges = new Map(); takeoverAttempts = createAttemptLimiter(10, 10 * 60 * 1000);
 }
 
 function renderResume() {
@@ -1223,7 +1499,7 @@ if (typeof document !== 'undefined') {
       el.textContent = f ? f.score : '--';
       el.className = 'score ' + (f ? ({ cyan: 'cyan-t', green: 'green', yellow: 'yellow', red: 'red' })[scoreColor(f.score)] : 'cyan-t');
       $('client-combo').textContent = combo > 1 ? `🔥 combo x${combo} — mantém no verde/ciano!` : 'combo: canta 5s no verde/ciano pra multiplicar';
-      sendToStage({ type: 'mic', by: myName, byId: myId, score: f ? f.score : null, note: f && f.note, combo, wave });
+      sendToStage({ type: 'mic', score: f ? f.score : null, note: f && f.note, combo, wave });
     });
     e.target.textContent = on ? '🎙 Desligar microfone do celular' : '🎙 Usar meu celular como microfone';
   };

@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('assert');
-const { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery, detectLiteMode, liteProfile, trimRoom, MAX_HISTORY } = require('./app.js');
+const { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery, detectLiteMode, liteProfile, trimRoom, MAX_HISTORY, cleanText, isValidClientId, validateJoin, validateSongRequest, validateMicFrame, createRateLimiter, createAttemptLimiter, makeNonce, takeoverProof, verifyTakeoverProof, publicRoom, buildStateMessage, sanitizePublicRoom, sanitizeTransferredRoom, buildTakeoverOkMessage } = require('./app.js');
 
 // código e PIN
 assert.strictEqual(makeCode(() => 0).length, 4);
@@ -378,4 +378,130 @@ assert.strictEqual(detectLiteMode({}), false);
   assert.strictEqual(room.queue.length, 50);
 }
 
-console.log('Todos os testes passaram ✔ (código/PIN, links, detector preciso + tracker, quatro cores, fim do vídeo/desistência, identidade/reconexão, busca e pontuação justa 70/30 presença por janelas+perdão, rock meter GH3, multiplicador do campeão, combo+ranking+encaixe, modo leve TV fraca)');
+
+// ---------- segurança: PIN nunca sai do palco + validação de clientes ----------
+{
+  const secretHash = 'a'.repeat(64);
+  const secRoom = {
+    code: 'NEON', pinHash: secretHash, pin: '1234',
+    people: [
+      { id: 'peer-palco', clientId: 'stage:NEON', name: 'Palco', stage: true, connected: true },
+      { id: 'peer-lukas', clientId: 'u-lukas-123', name: 'Lukas', stage: false, connected: true },
+      { id: 'peer-ana', clientId: 'u-ana-4567', name: 'Ana', stage: false, connected: true }
+    ],
+    queue: [{ by: 'Ana', byId: 'u-ana-4567', title: 'Evidências', videoId: 'dQw4w9WgXcQ' }],
+    current: { by: 'Lukas', byId: 'u-lukas-123', title: 'Bohemian Rhapsody', videoId: 'fJ9rUzIMcZQ' },
+    history: [{ by: 'Lukas', byId: 'u-lukas-123', title: 'X', videoId: 'dQw4w9WgXcQ', score: 88, breakdown: { tuning: 60, presence: 28, maxCombo: 3 } }],
+    ranking: {
+      'u-lukas-123': { byId: 'u-lukas-123', name: 'Lukas', total: 170, songs: 2, best: 90 },
+      'u-ana-4567': { byId: 'u-ana-4567', name: 'Ana', total: 95, songs: 1, best: 95 }
+    },
+    champion: { byId: 'u-lukas-123', name: 'Lukas', mult: 4 }
+  };
+  // broadcast: sem pinHash, sem PIN, sem identidade/conexão de ninguém
+  const stateMsg = buildStateMessage(secRoom, 'u-ana-4567');
+  const wire = JSON.stringify(stateMsg);
+  assert.ok(!wire.includes(secretHash) && !wire.includes('pinHash') && !wire.includes('"pin"'), 'broadcast não pode levar pinHash/PIN');
+  assert.ok(!wire.includes('u-lukas-123') && !wire.includes('u-ana-4567') && !wire.includes('peer-'), 'broadcast não pode levar clientId/ID de conexão de ninguém');
+  assert.strictEqual(stateMsg.room.current.mine, false, 'cantor é outro: mine=false');
+  assert.strictEqual(stateMsg.room.queue[0].mine, true, 'pedido da destinatária: mine=true');
+  assert.strictEqual(rankingList(stateMsg.room).find(r => r.name === 'Ana').mine, true);
+  assert.strictEqual(championMult(stateMsg.room), 4, 'multiplicador do campeão sobrevive sem expor IDs');
+  // estado público é idempotente ao sanitizar no cliente
+  assert.deepStrictEqual(sanitizePublicRoom(stateMsg.room), stateMsg.room, 'sanitizar estado público não muda nada');
+  // takeover-ok: sala completa pra quem provou o PIN, mas sem pinHash/PIN
+  const okMsg = buildTakeoverOkMessage(secRoom);
+  const okWire = JSON.stringify(okMsg);
+  assert.ok(!okWire.includes(secretHash) && !okWire.includes('pinHash') && !okWire.includes('"pin"'), 'takeover-ok não pode levar pinHash/PIN');
+  assert.strictEqual(okMsg.room.current.byId, 'u-lukas-123', 'sala transferida preserva byId (fila/ranking continuam)');
+  assert.strictEqual(okMsg.room.ranking['u-lukas-123'].total, 170);
+  // cliente sanitiza estado de palco falso: IDs e números malucos não passam
+  const fake = sanitizePublicRoom({ code: 'NEON', pinHash: secretHash,
+    people: [{ name: '<script>', clientId: 'u-x-123456', id: 'peer-x', stage: false }],
+    queue: [{ by: 'Eve', byId: 'u-eve-1234', title: 'T', videoId: 'dQw4w9WgXcQ', mine: true },
+            { by: 'Eve', title: 'inválido', videoId: 'não-é-id' }],
+    current: null, history: [],
+    ranking: { x: { byId: 'u-eve-1234', name: 'Eve', total: '<b>999</b>', songs: -3, best: 500 } },
+    champion: { byId: 'u-eve-1234', name: 'Eve', mult: 9999, forLeader: true } });
+  const fakeWire = JSON.stringify(fake);
+  assert.ok(!fakeWire.includes(secretHash) && !fakeWire.includes('u-eve-1234') && !fakeWire.includes('peer-x'), 'estado de palco falso é limpo de IDs/segredos');
+  assert.strictEqual(fake.queue.length, 1, 'pedido com videoId inválido cai fora');
+  assert.strictEqual(rankingList(fake)[0].total, 0, 'total não-numérico vira 0');
+  assert.strictEqual(rankingList(fake)[0].best, 100, 'best é clampado');
+  assert.ok(fake.champion.mult <= 98, 'multiplicador é clampado');
+
+  // join: identidade reservada do palco não pode ser reivindicada
+  assert.strictEqual(isValidClientId('stage:NEON'), false);
+  assert.strictEqual(validateJoin({ clientId: 'stage:NEON', name: 'Eve' }, 'peer-eve').clientId, 'peer-eve',
+    'convidado não vira o palco reivindicando stage:CODE');
+  assert.strictEqual(validateJoin({ clientId: 'u-lukas-123', name: '  Lukas\n' }, 'peer-x').name, 'Lukas');
+  assert.ok(validateJoin({ clientId: 'u-lukas-123', name: 'x'.repeat(80) }, 'peer-x').name.length <= 24, 'nome tem teto');
+  assert.strictEqual(validateJoin('não é objeto', 'peer-x'), null);
+  assert.strictEqual(cleanText(42, 10), null, 'texto não-string é rejeitado');
+
+  // pedido: só de quem entrou, by/byId da conexão (não do declarado), validado
+  const ana = { id: 'peer-ana', clientId: 'u-ana-4567', name: 'Ana' };
+  const req = validateSongRequest({ by: 'Lukas', byId: 'u-lukas-123', title: '  Evidências  ', videoId: 'dQw4w9WgXcQ' }, ana, 0);
+  assert.strictEqual(req.by, 'Ana'); assert.strictEqual(req.byId, 'u-ana-4567', 'pedido não pode ser no nome de outra pessoa');
+  assert.strictEqual(req.title, 'Evidências');
+  assert.strictEqual(validateSongRequest({ title: 'X', videoId: 'curto' }, ana, 0), null, 'videoId inválido rejeitado');
+  assert.strictEqual(validateSongRequest({ title: '', videoId: 'dQw4w9WgXcQ' }, ana, 0), null, 'título vazio rejeitado');
+  assert.strictEqual(validateSongRequest({ title: 123, videoId: 'dQw4w9WgXcQ' }, ana, 0), null, 'título não-string rejeitado');
+  assert.strictEqual(validateSongRequest({ title: 'X', videoId: 'dQw4w9WgXcQ' }, null, 0), null, 'quem não entrou não pede');
+  assert.strictEqual(validateSongRequest({ title: 'X', videoId: 'dQw4w9WgXcQ' }, ana, 50), null, 'fila cheia rejeita');
+  assert.ok(validateSongRequest({ title: 'y'.repeat(300), videoId: 'dQw4w9WgXcQ' }, ana, 0).title.length <= 120, 'título tem teto');
+
+  // mic: só a conexão do cantor atual; valores clampados; formato errado rejeita
+  const lukas = { id: 'peer-lukas', clientId: 'u-lukas-123', name: 'Lukas' };
+  const current = { by: 'Lukas', byId: 'u-lukas-123', title: 'Bohemian Rhapsody', videoId: 'fJ9rUzIMcZQ' };
+  assert.strictEqual(validateMicFrame({ score: 95, byId: 'u-lukas-123' }, ana, current), null,
+    'mic de não-cantor é rejeitado mesmo declarando o byId do cantor');
+  assert.strictEqual(validateMicFrame({ score: 95 }, lukas, null), null, 'sem música rolando, sem mic');
+  const frame = validateMicFrame({ score: 150, note: 'Dó', combo: 99, wave: Array(500).fill(7) }, lukas, current);
+  assert.strictEqual(frame.score, 100, 'nota clampada em 100');
+  assert.strictEqual(frame.combo, 4, 'combo clampado');
+  assert.strictEqual(frame.wave.length, 128, 'onda truncada no teto');
+  assert.ok(frame.wave.every(v => v >= -1 && v <= 1), 'onda clampada em -1..1');
+  assert.strictEqual(validateMicFrame({ score: -5 }, lukas, current).score, 0, 'nota clampada em 0');
+  assert.strictEqual(validateMicFrame({ score: null, wave: [] }, lukas, current).score, null, 'silêncio continua valendo');
+  assert.strictEqual(validateMicFrame({ score: '95' }, lukas, current), null, 'nota string rejeita o frame');
+  assert.strictEqual(validateMicFrame({ score: NaN }, lukas, current), null, 'nota NaN rejeita o frame');
+  assert.strictEqual(validateMicFrame({ score: 80, note: '<b>X</b>' }, lukas, current).note, null, 'nota musical fora da lista vira null');
+
+  // limite de taxa por conexão e de tentativas de takeover
+  const limiter = createRateLimiter();
+  for (let i = 0; i < 20; i++) assert.strictEqual(limiter.allow('peer-a:mic', 1000, 20, 1000), true);
+  assert.strictEqual(limiter.allow('peer-a:mic', 1000, 20, 1000), false, '21º frame no mesmo segundo é barrado');
+  assert.strictEqual(limiter.allow('peer-b:mic', 1000, 20, 1000), true, 'limite é por conexão');
+  assert.strictEqual(limiter.allow('peer-a:mic', 2001, 20, 1000), true, 'janela deslizante libera depois');
+  limiter.forgetPrefix('peer-a:');
+  assert.strictEqual(limiter.allow('peer-a:mic', 2001, 1, 1000), true, 'forgetPrefix limpa a conexão');
+  const attempts = createAttemptLimiter(3, 600000);
+  attempts.recordFailure(0); attempts.recordFailure(1);
+  assert.strictEqual(attempts.blocked(2), false);
+  attempts.recordFailure(2);
+  assert.strictEqual(attempts.blocked(3), true, 'falhas demais bloqueiam novos desafios');
+  assert.strictEqual(attempts.blocked(600003), false, 'bloqueio expira com a janela');
+  attempts.recordFailure(600004); attempts.reset();
+  assert.strictEqual(attempts.blocked(600005), false, 'acerto reseta as falhas');
+  assert.ok(makeNonce().length >= 32 && makeNonce() !== makeNonce(), 'nonce longo e único');
+}
+(async () => {
+  // takeover por desafio-resposta: prova certa passa, errada e replay não
+  const cryptoHash = async text => {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+  };
+  const pinHash = await cryptoHash('NEON:1234');
+  const wrongHash = await cryptoHash('NEON:9999');
+  const nonce = makeNonce();
+  const proof = await takeoverProof(pinHash, nonce);
+  assert.notStrictEqual(proof, pinHash, 'a prova não é o hash (nada reutilizável trafega)');
+  assert.strictEqual(await verifyTakeoverProof(pinHash, nonce, proof), true, 'PIN certo assume o palco');
+  assert.strictEqual(await verifyTakeoverProof(pinHash, nonce, await takeoverProof(wrongHash, nonce)), false, 'PIN errado é recusado');
+  assert.strictEqual(await verifyTakeoverProof(pinHash, makeNonce(), proof), false, 'prova capturada não serve pra outro nonce (replay)');
+  assert.strictEqual(await verifyTakeoverProof(pinHash, nonce, pinHash), false, 'mandar o hash direto não funciona mais');
+  assert.strictEqual(await verifyTakeoverProof(pinHash, nonce, 'lixo'), false);
+
+console.log('Todos os testes passaram ✔ (código/PIN, links, detector preciso + tracker, quatro cores, fim do vídeo/desistência, identidade/reconexão, busca e pontuação justa 70/30 presença por janelas+perdão, rock meter GH3, multiplicador do campeão, combo+ranking+encaixe, modo leve TV fraca, segurança: PIN fora do broadcast/takeover por desafio-resposta, mic só do cantor, validação e limites)');
+})().catch(err => { console.error(err); process.exit(1); });
