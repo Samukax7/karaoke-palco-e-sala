@@ -1,4 +1,4 @@
-# Karaokê Palco e Sala — versão independente 🎤
+# KANT-AI — karaokê (ex-Karaokê Palco e Sala), versão independente 🎤
 
 Karaokê de festa estilo Guitar Hero de voz, fora do Muse, com link próprio e
 microfone liberado pelo navegador.

@@ -289,6 +289,16 @@ assert.strictEqual(calibratedQuality(25), 0);
   assert.strictEqual(rockMeterZone(70), 'green'); assert.strictEqual(rockMeterZone(95), 'green', 'ciano mora no verde do mostrador');
   assert.strictEqual(rockMeterZone(null), 'red');
   assert.ok(rockMeterAngle(0) < rockMeterAngle(40) && rockMeterAngle(40) < rockMeterAngle(65) && rockMeterAngle(65) < rockMeterAngle(100));
+  // calibração no arco externo: âncoras nota->ângulo (cor da régua na ponta)
+  assert.strictEqual(rockMeterAngle(0), -90, 'nota 0 = início do vermelho (-100 da escala)');
+  assert.strictEqual(rockMeterAngle(25), -82, 'nota 25 ainda no vermelho');
+  assert.strictEqual(rockMeterAngle(40), -30, 'nota 40 = início do amarelo');
+  assert.strictEqual(rockMeterAngle(50), -22, 'nota 50 no meio do amarelo');
+  assert.strictEqual(rockMeterAngle(65), -15, 'nota 65 = início do verde');
+  assert.strictEqual(rockMeterAngle(82), 10, 'nota 82 no verde');
+  assert.strictEqual(rockMeterAngle(100), 90, 'nota 100 = fim do ciano (+100 da escala)');
+  assert.strictEqual(rockMeterAngle(null), -90, 'silêncio repousa no início do vermelho');
+  assert.strictEqual(rockMeterAngle(-5), -90); assert.strictEqual(rockMeterAngle(140), 90);
   const m = createRockMeter();
   let out;
   for (let i = 0; i < 299; i++) out = m.push(80, 0.1);

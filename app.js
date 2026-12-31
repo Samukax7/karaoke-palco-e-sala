@@ -1,5 +1,5 @@
 'use strict';
-/* Karaokê Palco e Sala — versão independente.
+/* KANT-AI — karaokê (ex-Karaokê Palco e Sala), versão independente.
    Arquitetura: site estático. O PALCO é o host da sala via WebRTC (PeerJS):
    o ID do palco deriva do código da sala, clientes conectam direto nele.
    Sem backend próprio. Busca no YouTube: função serverless /api/search
@@ -353,12 +353,23 @@ function createSongScorer(opts = {}) {
    ciano também mora no verde). A agulha aponta conforme a nota ao vivo.
    A peça inteira só acende CIANO depois de 30s CONTÍNUOS no verde; sair do
    verde (ou silêncio) apaga o ciano e zera a contagem. */
+/* Calibração da agulha pelo ARCO EXTERNO colorido (arco-escala.png, guia
+   do Lukas): centro medido (150,152) na peça 303x199, banda colorida
+   r80..112; fronteiras de matiz no meio da banda (r95): vermelho até
+   -75°, laranja -75..-30°, amarelo -30..-15°, verde -15..+37°,
+   ciano +37..+90° (ângulo a partir da vertical, -90 = ponta -100 da
+   escala, +90 = ponta +100). Âncoras nota->ângulo pra ponta cair na cor
+   da régua: 0 no início do vermelho, 40 no início do amarelo, 65 no
+   início do verde, 100 no fim do ciano; interpolação linear entre elas. */
+const ROCK_METER_ANCHORS = [[0, -90], [25, -82], [40, -30], [50, -22], [65, -15], [82, 10], [100, 90]];
 function rockMeterAngle(score) {
-  if (typeof score !== 'number') return -55;
+  if (typeof score !== 'number') return -90;
   const s = Math.max(0, Math.min(100, score));
-  if (s < 40) return -55 + (s / 40) * 37;          // vermelho: -55..-18
-  if (s < 65) return -18 + ((s - 40) / 25) * 36;   // amarelo:  -18..18
-  return 18 + ((s - 65) / 35) * 37;                // verde:     18..55
+  for (let i = 1; i < ROCK_METER_ANCHORS.length; i++) {
+    const [s1, a1] = ROCK_METER_ANCHORS[i - 1], [s2, a2] = ROCK_METER_ANCHORS[i];
+    if (s <= s2) return a1 + ((s - s1) / (s2 - s1)) * (a2 - a1);
+  }
+  return 90;
 }
 function rockMeterZone(score) {
   if (typeof score !== 'number' || score < 40) return 'red';
@@ -366,11 +377,11 @@ function rockMeterZone(score) {
 }
 function createRockMeter(opts = {}) {
   const cyanAfterSec = opts.cyanAfterSec ?? 30;
-  let greenSec = 0, angle = -55;
+  let greenSec = 0, angle = -90;
   return {
     get greenSec() { return greenSec; },
     get cyan() { return greenSec >= cyanAfterSec - 1e-6; },
-    reset() { greenSec = 0; angle = -55; },
+    reset() { greenSec = 0; angle = -90; },
     push(score, dt) {
       const zone = rockMeterZone(score);
       if (zone === 'green' && dt > 0) greenSec += dt; else if (zone !== 'green') greenSec = 0;
@@ -771,6 +782,10 @@ function applyLiteMode() {
     const b = $(id); if (b) b.textContent = liteMode ? '🍃 Modo leve: ligado' : '🍃 Modo leve: desligado';
   }
   lastScopeDrawAt = 0; lastNeedleAngle = null;
+  for (const id of ['mascot-video', 'home-mascot-video']) {
+    const mv = $(id);
+    if (mv) { if (liteMode) mv.pause(); else mv.play().catch(() => {}); }
+  }
 }
 function toggleLiteMode() {
   try { localStorage.setItem(LS_LITE, liteMode ? 'off' : 'on'); } catch (e) {}
@@ -912,9 +927,11 @@ function setScore(score, note, combo) {
   // Agulha só mexe no DOM se andou de verdade (em TV fraca, cada repaint
   // do SVG sobre o vídeo custa); o estado interno continua exato.
   if (needle && (lastNeedleAngle == null || Math.abs(m.angle - lastNeedleAngle) >= perf.needleStepDeg)) {
-    needle.setAttribute('transform', `rotate(${m.angle.toFixed(1)} 100 92)`);
+    needle.style.transform = `translate(-29.2%,-83.3%) rotate(${(m.angle - 24.5).toFixed(1)}deg)`; // agulha recortada nasce a +24,5° da vertical; pivô = cubo (21,100) da peça 72x120
     lastNeedleAngle = m.angle;
   }
+  const num = $('score-number');
+  if (num) { const t = score == null ? '0' : String(Math.round(score)); if (num.textContent !== t) num.textContent = t; }
   if (!label) return;
   const text = score == null
     ? (combo > 1 ? `🔥 combo x${combo} — canta pra manter!` : 'medidor de afinação')
@@ -930,23 +947,53 @@ function drawScope(wave, score) {
   if (typeof document !== 'undefined' && document.hidden && wave) return;
   lastScopeDrawAt = nowMs;
   const cv = $('scope'), ctx = cv.getContext('2d');
-  ctx.clearRect(0, 0, cv.width, cv.height);
-  ctx.strokeStyle = '#3b1d6e'; ctx.beginPath(); ctx.moveTo(0, cv.height / 2); ctx.lineTo(cv.width, cv.height / 2); ctx.stroke();
-  if (!wave || !wave.length) return;
-  ctx.strokeStyle = score == null ? '#a855f7' : ({ cyan: '#22d3ee', green: '#22c55e', yellow: '#facc15', red: '#ef4444' })[scoreColor(score)];
-  ctx.lineWidth = liteMode ? 2 : 3;
-  // shadowBlur em canvas é dos efeitos mais caros em GPU fraca: fora no leve.
-  ctx.shadowColor = ctx.strokeStyle; ctx.shadowBlur = liteMode ? 0 : 12;
-  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-  const pts = wave.map((v, i) => [i / (wave.length - 1) * cv.width, cv.height / 2 + v * cv.height * 0.48]);
-  ctx.beginPath();
-  ctx.moveTo(pts[0][0], pts[0][1]);
-  for (let i = 1; i < pts.length - 1; i++) {
-    const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
-    ctx.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+  const W = cv.width, H = cv.height, mid = H / 2;
+  ctx.clearRect(0, 0, W, H);
+  // Fundo, grade e moldura da cápsula são construídos em CSS;
+  // o canvas desenha só o elemento vivo (onda + espectro).
+  if (liteMode) { ctx.fillStyle = '#05020c'; ctx.fillRect(0, 0, W, H); }
+  // Linha central ciano da referência.
+  ctx.strokeStyle = liteMode ? '#155e75' : 'rgba(34,211,238,.55)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(6, mid); ctx.lineTo(W - 6, mid); ctx.stroke();
+  if (!liteMode) { // notinha + brilhos, como na referência
+    ctx.fillStyle = 'rgba(192,132,252,.9)'; ctx.font = `${Math.round(H * .22)}px sans-serif`;
+    ctx.fillText('♪', W - H * .42, H * .30);
+    ctx.fillStyle = 'rgba(240,171,252,.75)';
+    [[.06,.30],[.30,.72],[.68,.24],[.90,.68]].forEach(([fx,fy]) => { ctx.beginPath(); ctx.arc(W*fx, H*fy, 1.8, 0, 7); ctx.fill(); });
   }
-  ctx.lineTo(pts[pts.length - 1][0], pts[pts.length - 1][1]);
-  ctx.stroke(); ctx.shadowBlur = 0;
+  if (!wave || !wave.length) return;
+  const pts = wave.map((v, i) => [i / (wave.length - 1) * W, mid + v * H * 0.42]);
+  const trace = () => {
+    ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length - 1; i++) {
+      const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
+      ctx.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+    }
+    ctx.lineTo(pts[pts.length - 1][0], pts[pts.length - 1][1]);
+  };
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  if (!liteMode) {
+    // Espectro: barrinhas verticais espelhadas sob a onda (harmônicos da referência).
+    ctx.strokeStyle = 'rgba(34,211,238,.38)'; ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i += 2) {
+      const amp = Math.abs(pts[i][1] - mid);
+      ctx.moveTo(pts[i][0], mid - amp * .92); ctx.lineTo(pts[i][0], mid + amp * .92);
+    }
+    ctx.stroke();
+    // Preenchimento translúcido entre a onda e o centro.
+    trace(); ctx.lineTo(W, mid); ctx.lineTo(0, mid); ctx.closePath();
+    const fill = ctx.createLinearGradient(0, 0, 0, H);
+    fill.addColorStop(0, 'rgba(34,211,238,.20)'); fill.addColorStop(.5, 'rgba(34,211,238,.04)'); fill.addColorStop(1, 'rgba(168,85,247,.16)');
+    ctx.fillStyle = fill; ctx.fill();
+  }
+  // Onda viva sempre ciano brilhante, núcleo quase branco (referência).
+  // shadowBlur em canvas é dos efeitos mais caros em GPU fraca: fora no leve.
+  ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = liteMode ? 2 : 3.4;
+  ctx.shadowColor = '#22d3ee'; ctx.shadowBlur = liteMode ? 0 : 14;
+  trace(); ctx.stroke();
+  if (!liteMode) { ctx.strokeStyle = 'rgba(224,254,255,.95)'; ctx.lineWidth = 1.3; ctx.shadowBlur = 6; trace(); ctx.stroke(); }
+  ctx.shadowBlur = 0;
 }
 
 /* ---------- palco (host) ---------- */
