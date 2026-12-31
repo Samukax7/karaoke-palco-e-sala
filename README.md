@@ -46,7 +46,9 @@ microfone liberado pelo navegador.
 - **Sala com cadastro:** criar o palco gera **código da sala + PIN**. Com
   código + PIN, qualquer aparelho retoma o mesmo palco (mesma fila) — o PIN
   é provado por desafio-resposta e nunca trafega (ver Segurança abaixo).
-- **Clientes (até 10):** entram pelo celular só com o código, buscam a música
+- **Clientes (até 10):** entram pelo celular lendo o **QR code** ao lado do
+  código da sala no palco (cai direto na entrada com a sala preenchida; tocar
+  no QR amplia pra TV longe) ou digitando o código, buscam a música
   no YouTube dentro do app (a busca já procura a versão karaokê — ninguém
   precisa caçar link; colar link é só uma alternativa discreta), pedem pra
   fila e veem a vez deles.

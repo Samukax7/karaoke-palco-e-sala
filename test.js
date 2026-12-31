@@ -1,11 +1,38 @@
 'use strict';
 const assert = require('assert');
-const { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery, detectLiteMode, liteProfile, trimRoom, MAX_HISTORY, cleanText, isValidClientId, validateJoin, validateSongRequest, validateMicFrame, createRateLimiter, createAttemptLimiter, makeNonce, takeoverProof, verifyTakeoverProof, publicRoom, buildStateMessage, sanitizePublicRoom, sanitizeTransferredRoom, buildTakeoverOkMessage } = require('./app.js');
+const { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery, detectLiteMode, liteProfile, trimRoom, MAX_HISTORY, cleanText, isValidClientId, validateJoin, validateSongRequest, validateMicFrame, createRateLimiter, createAttemptLimiter, makeNonce, takeoverProof, verifyTakeoverProof, publicRoom, buildStateMessage, sanitizePublicRoom, sanitizeTransferredRoom, buildTakeoverOkMessage, qrMatrix, joinUrlFor, parseSalaParam } = require('./app.js');
 
 // código e PIN
 assert.strictEqual(makeCode(() => 0).length, 4);
 assert.strictEqual(makePin(() => 0.5), '5000');
 assert.strictEqual(peerIdFor('NEON'), 'karaoke-palco-sala-neon');
+
+// QR da sala: URL só com o código (PIN nunca), leitura do parâmetro e matriz
+assert.strictEqual(joinUrlFor('https://samukax7.github.io/karaoke-palco-e-sala/', 'ztkv'),
+  'https://samukax7.github.io/karaoke-palco-e-sala/?sala=ZTKV');
+assert.strictEqual(joinUrlFor('https://exemplo.com/app/?sala=VELHA#x', 'neon'),
+  'https://exemplo.com/app/?sala=NEON', 'base limpa de query/hash antigos');
+assert.ok(!joinUrlFor('https://exemplo.com/', 'NEON').includes('pin'), 'PIN fora da URL do QR');
+assert.strictEqual(parseSalaParam('?sala=ZTKV'), 'ZTKV');
+assert.strictEqual(parseSalaParam('?sala=ztkv&outro=1'), 'ZTKV');
+assert.strictEqual(parseSalaParam('?outro=1'), null);
+assert.strictEqual(parseSalaParam('?sala=AB'), null, 'código curto demais não preenche');
+assert.strictEqual(parseSalaParam('?sala=ABC-DE'), null, 'código com símbolo não preenche');
+assert.strictEqual(parseSalaParam(''), null);
+{
+  const qr = qrMatrix('https://samukax7.github.io/karaoke-palco-e-sala/?sala=ZTKV');
+  assert.ok(qr && qr.version === 4 && qr.size === 33, 'URL publicada cabe na versão 4');
+  assert.strictEqual(qr.modules.length, 33);
+  assert.ok(qr.modules.every(row => row.length === 33));
+  // localizadores nos 3 cantos
+  assert.ok(qr.modules[0][0] && qr.modules[0][6] && qr.modules[6][0] && qr.modules[3][3]);
+  assert.ok(qr.modules[0][32] && qr.modules[32][0] && !qr.modules[32][32]);
+  const again = qrMatrix('https://samukax7.github.io/karaoke-palco-e-sala/?sala=ZTKV');
+  assert.deepStrictEqual(again.modules, qr.modules, 'QR determinístico');
+  assert.notDeepStrictEqual(qrMatrix('https://samukax7.github.io/karaoke-palco-e-sala/?sala=NEON').modules,
+    qr.modules, 'código diferente gera QR diferente');
+  assert.strictEqual(qrMatrix('x'.repeat(500)), null, 'texto longo demais não gera QR quebrado');
+}
 
 // links do YouTube
 assert.strictEqual(parseYouTubeId('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
@@ -513,5 +540,5 @@ assert.strictEqual(detectLiteMode({}), false);
   assert.strictEqual(await verifyTakeoverProof(pinHash, nonce, pinHash), false, 'mandar o hash direto não funciona mais');
   assert.strictEqual(await verifyTakeoverProof(pinHash, nonce, 'lixo'), false);
 
-console.log('Todos os testes passaram ✔ (código/PIN, links, detector preciso + tracker, quatro cores, fim do vídeo/desistência, identidade/reconexão, busca e pontuação justa 70/30 presença por janelas+perdão, rock meter GH3, multiplicador do campeão, combo+ranking+encaixe, modo leve TV fraca, segurança: PIN fora do broadcast/takeover por desafio-resposta, mic só do cantor, validação e limites)');
+console.log('Todos os testes passaram ✔ (código/PIN, links, detector preciso + tracker, quatro cores, fim do vídeo/desistência, identidade/reconexão, busca e pontuação justa 70/30 presença por janelas+perdão, rock meter GH3, multiplicador do campeão, combo+ranking+encaixe, modo leve TV fraca, QR da sala local sem PIN na URL, segurança: PIN fora do broadcast/takeover por desafio-resposta, mic só do cantor, validação e limites)');
 })().catch(err => { console.error(err); process.exit(1); });

@@ -729,7 +729,230 @@ function sanitizeTransferredRoom(input) {
   };
 }
 function buildTakeoverOkMessage(room) { return { type: 'takeover-ok', room: sanitizeTransferredRoom(room) }; }
-if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery, detectLiteMode, liteProfile, trimRoom, MAX_HISTORY, cleanText, clampNumber, isValidVideoId, isValidClientId, validateJoin, validateSongRequest, validateMicFrame, createRateLimiter, createAttemptLimiter, makeNonce, takeoverProof, verifyTakeoverProof, publicRoom, buildStateMessage, sanitizePublicRoom, sanitizeTransferredRoom, buildTakeoverOkMessage, MAX_NAME_LEN, MAX_TITLE_LEN, MAX_WAVE_POINTS, MAX_QUEUE };
+/* ---------- QR code da sala (geração 100% local, sem CDN/serviço) ----------
+   Codifica só a URL de entrada com o código da sala (?sala=XXXX).
+   PIN nunca entra no QR nem na URL. Encoder QR modo byte, correção M,
+   versões 1–10 (URL publicada cabe na v4/v5). */
+const QR_TOTAL_CW = [26, 44, 70, 100, 134, 172, 196, 242, 292, 346];
+const QR_EC_PER_BLOCK = [10, 16, 26, 18, 24, 16, 18, 22, 22, 26]; // nível M
+const QR_NUM_BLOCKS = [1, 1, 1, 2, 2, 4, 4, 4, 5, 5];             // nível M
+const QR_REMAINDER_BITS = [0, 7, 7, 7, 7, 7, 0, 0, 0, 0];
+const QR_ALIGN_CENTERS = [[], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34],
+  [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50]];
+function qrDataCapacityBits(version) {
+  return (QR_TOTAL_CW[version - 1] - QR_EC_PER_BLOCK[version - 1] * QR_NUM_BLOCKS[version - 1]) * 8;
+}
+function gfMul(x, y) {
+  let z = 0;
+  for (let i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11D); if (((y >>> i) & 1) !== 0) z ^= x; }
+  return z;
+}
+function rsComputeDivisor(degree) {
+  const result = new Array(degree).fill(0); result[degree - 1] = 1;
+  let root = 1;
+  for (let i = 0; i < degree; i++) {
+    for (let j = 0; j < result.length; j++) {
+      result[j] = gfMul(result[j], root);
+      if (j + 1 < result.length) result[j] ^= result[j + 1];
+    }
+    root = gfMul(root, 0x02);
+  }
+  return result;
+}
+function rsComputeRemainder(data, divisor) {
+  const result = new Array(divisor.length).fill(0);
+  for (const b of data) {
+    const factor = b ^ result.shift(); result.push(0);
+    divisor.forEach((coef, i) => { result[i] ^= gfMul(coef, factor); });
+  }
+  return result;
+}
+function qrUtf8Bytes(text) {
+  if (typeof TextEncoder !== 'undefined') return [...new TextEncoder().encode(text)];
+  const s = unescape(encodeURIComponent(text));
+  return [...s].map(c => c.charCodeAt(0));
+}
+function qrMatrix(text) {
+  const bytes = qrUtf8Bytes(String(text));
+  let version = 0;
+  for (let v = 1; v <= 10; v++) {
+    const countBits = v <= 9 ? 8 : 16;
+    if (4 + countBits + bytes.length * 8 <= qrDataCapacityBits(v)) { version = v; break; }
+  }
+  if (!version) return null;
+  // fluxo de bits: modo byte + tamanho + dados + terminador + padding
+  const bits = [];
+  const pushBits = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+  pushBits(0x4, 4); pushBits(bytes.length, version <= 9 ? 8 : 16);
+  bytes.forEach(b => pushBits(b, 8));
+  const capBits = qrDataCapacityBits(version);
+  pushBits(0, Math.min(4, capBits - bits.length));
+  pushBits(0, (8 - bits.length % 8) % 8);
+  for (let pad = 0xEC; bits.length < capBits; pad ^= 0xEC ^ 0x11) pushBits(pad, 8);
+  const dataCw = [];
+  for (let i = 0; i < bits.length; i += 8) dataCw.push(parseInt(bits.slice(i, i + 8).join(''), 2));
+  // blocos + correção Reed-Solomon + intercalação
+  const numBlocks = QR_NUM_BLOCKS[version - 1], ecLen = QR_EC_PER_BLOCK[version - 1];
+  const totalCw = QR_TOTAL_CW[version - 1];
+  const shortBlockLen = Math.floor(totalCw / numBlocks);
+  const numLong = totalCw % numBlocks;
+  const divisor = rsComputeDivisor(ecLen);
+  const blocks = []; let k = 0;
+  for (let i = 0; i < numBlocks; i++) {
+    const datLen = shortBlockLen - ecLen + (i >= numBlocks - numLong ? 1 : 0);
+    const dat = dataCw.slice(k, k + datLen); k += datLen;
+    blocks.push({ dat, ec: rsComputeRemainder(dat, divisor) });
+  }
+  const resultBits = [];
+  const maxDat = Math.max(...blocks.map(b => b.dat.length));
+  for (let i = 0; i < maxDat; i++)
+    blocks.forEach(blk => { if (i < blk.dat.length) pushBitsInto(resultBits, blk.dat[i], 8); });
+  for (let i = 0; i < ecLen; i++)
+    blocks.forEach(blk => pushBitsInto(resultBits, blk.ec[i], 8));
+  for (let i = 0; i < QR_REMAINDER_BITS[version - 1]; i++) resultBits.push(0);
+  return qrDrawMatrix(version, resultBits);
+}
+function pushBitsInto(arr, val, len) { for (let i = len - 1; i >= 0; i--) arr.push((val >>> i) & 1); }
+function qrDrawMatrix(version, dataBits) {
+  const size = version * 4 + 17;
+  let modules = Array.from({ length: size }, () => new Array(size).fill(false));
+  let isFunc = Array.from({ length: size }, () => new Array(size).fill(false));
+  const setFunc = (x, y, dark) => {
+    if (x >= 0 && x < size && y >= 0 && y < size) { modules[y][x] = dark; isFunc[y][x] = true; }
+  };
+  // temporização
+  for (let i = 0; i < size; i++) { setFunc(6, i, i % 2 === 0); setFunc(i, 6, i % 2 === 0); }
+  // localizadores (3 cantos)
+  const finder = (cx, cy) => {
+    for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+      const dist = Math.max(Math.abs(dx), Math.abs(dy));
+      setFunc(cx + dx, cy + dy, dist !== 2 && dist !== 4);
+    }
+  };
+  finder(3, 3); finder(size - 4, 3); finder(3, size - 4);
+  // alinhamento
+  const centers = QR_ALIGN_CENTERS[version - 1];
+  for (const cy of centers) for (const cx of centers) {
+    if ((cx === centers[0] && cy === centers[0]) ||
+        (cx === centers[0] && cy === centers[centers.length - 1]) ||
+        (cx === centers[centers.length - 1] && cy === centers[0])) continue;
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++)
+      setFunc(cx + dx, cy + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+  }
+  // reserva de formato (preenchida por máscara) + módulo escuro
+  const drawFormat = (mask, mod) => {
+    const data = mask; // nível M = 00 nos 2 bits altos
+    let rem = data;
+    for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+    const bitsVal = ((data << 10) | rem) ^ 0x5412;
+    const getBit = i => ((bitsVal >>> i) & 1) !== 0;
+    for (let i = 0; i <= 5; i++) mod[i][8] = getBit(i);
+    mod[7][8] = getBit(6); mod[8][8] = getBit(7); mod[8][7] = getBit(8);
+    for (let i = 9; i < 15; i++) mod[8][14 - i] = getBit(i);
+    for (let i = 0; i < 8; i++) mod[8][size - 1 - i] = getBit(i);
+    for (let i = 8; i < 15; i++) mod[size - 15 + i][8] = getBit(i);
+    mod[size - 8][8] = true;
+  };
+  for (let i = 0; i < 9; i++) { isFunc[8][i] = true; isFunc[i][8] = true; }
+  for (let i = 0; i < 8; i++) { isFunc[8][size - 1 - i] = true; isFunc[size - 1 - i][8] = true; }
+  // informação de versão
+  if (version >= 7) {
+    let rem = version;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1F25);
+    const bitsVal = (version << 12) | rem;
+    for (let i = 0; i < 18; i++) {
+      const dark = ((bitsVal >>> i) & 1) !== 0;
+      setFunc(size - 11 + i % 3, Math.floor(i / 3), dark);
+      setFunc(Math.floor(i / 3), size - 11 + i % 3, dark);
+    }
+  }
+  // dados em zigue-zague
+  let bitIdx = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert++) {
+      for (let j = 0; j < 2; j++) {
+        const x = right - j;
+        const upward = ((right + 1) & 2) === 0;
+        const y = upward ? size - 1 - vert : vert;
+        if (!isFunc[y][x] && bitIdx < dataBits.length) modules[y][x] = dataBits[bitIdx++] !== 0;
+      }
+    }
+  }
+  // máscaras: escolhe a de menor penalidade
+  const maskBit = (mask, x, y) => {
+    switch (mask) {
+      case 0: return (x + y) % 2 === 0;
+      case 1: return y % 2 === 0;
+      case 2: return x % 3 === 0;
+      case 3: return (x + y) % 3 === 0;
+      case 4: return (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0;
+      case 5: return (x * y) % 2 + (x * y) % 3 === 0;
+      case 6: return ((x * y) % 2 + (x * y) % 3) % 2 === 0;
+      default: return ((x + y) % 2 + (x * y) % 3) % 2 === 0;
+    }
+  };
+  let best = null, bestPenalty = Infinity;
+  for (let mask = 0; mask < 8; mask++) {
+    const trial = modules.map(row => row.slice());
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++)
+      if (!isFunc[y][x] && maskBit(mask, x, y)) trial[y][x] = !trial[y][x];
+    drawFormat(mask, trial);
+    const p = qrPenalty(trial);
+    if (p < bestPenalty) { bestPenalty = p; best = trial; }
+  }
+  return { version, size, modules: best };
+}
+function qrPenalty(modules) {
+  const size = modules.length; let penalty = 0;
+  const runHistory = new Array(7).fill(0);
+  const finderPenalty = () => {
+    const n = runHistory[1];
+    const core = n > 0 && runHistory[2] === n && runHistory[3] === n * 3 &&
+      runHistory[4] === n && runHistory[5] === n;
+    return (core && runHistory[0] >= n * 4 && runHistory[6] >= n ? 40 : 0) +
+           (core && runHistory[6] >= n * 4 && runHistory[0] >= n ? 40 : 0);
+  };
+  const linePenalty = get => {
+    let p = 0, runColor = false, runLen = 0;
+    runHistory.fill(0);
+    for (let i = 0; i < size; i++) {
+      if (get(i) === runColor) {
+        runLen++;
+        if (runLen === 5) p += 3; else if (runLen > 5) p++;
+      } else {
+        runHistory.pop(); runHistory.unshift(runLen);
+        if (!runColor) p += finderPenalty();
+        runColor = get(i); runLen = 1;
+      }
+    }
+    if (runColor) { runHistory.pop(); runHistory.unshift(runLen); }
+    else { runHistory.pop(); runHistory.unshift(runLen + size); }
+    p += finderPenalty();
+    return p;
+  };
+  for (let y = 0; y < size; y++) penalty += linePenalty(x => modules[y][x]);
+  for (let x = 0; x < size; x++) penalty += linePenalty(y => modules[y][x]);
+  for (let y = 0; y < size - 1; y++) for (let x = 0; x < size - 1; x++)
+    if (modules[y][x] === modules[y][x + 1] && modules[y][x] === modules[y + 1][x] &&
+        modules[y][x] === modules[y + 1][x + 1]) penalty += 3;
+  let dark = 0;
+  modules.forEach(row => row.forEach(c => { if (c) dark++; }));
+  const total = size * size;
+  const k = Math.ceil(Math.abs(dark * 20 - total * 10) / total) - 1;
+  penalty += k * 10;
+  return penalty;
+}
+/* URL que o QR codifica: só o código da sala, nunca o PIN. */
+function joinUrlFor(base, code) {
+  const clean = String(base || '').split(/[?#]/)[0];
+  return clean + '?sala=' + encodeURIComponent(String(code || '').trim().toUpperCase());
+}
+function parseSalaParam(search) {
+  const m = String(search || '').match(/[?&]sala=([A-Za-z0-9]{4,6})(?:&|$)/);
+  return m ? m[1].toUpperCase() : null;
+}
+if (typeof module !== 'undefined') module.exports = { makeCode, makePin, parseYouTubeId, detectPitch, createPitchTracker, freqToNote, frameScore, arrangementFit, calibratedQuality, createComboTracker, createSongScorer, presenceRatioFromIntervals, rockMeterAngle, rockMeterZone, createRockMeter, updateRanking, rankingList, championMult, scoreColor, scoreVerdict, finalVerdict, parseYouTubePlayerMessage, parseYouTubePlayerInfo, finalScore, peerIdFor, upsertIdentity, markOffline, purgeGhosts, normalizeSearchResults, parsePipedResults, parseInvidiousResults, invidiousHostsFromDiscovery, detectLiteMode, liteProfile, trimRoom, MAX_HISTORY, cleanText, clampNumber, isValidVideoId, isValidClientId, validateJoin, validateSongRequest, validateMicFrame, createRateLimiter, createAttemptLimiter, makeNonce, takeoverProof, verifyTakeoverProof, publicRoom, buildStateMessage, sanitizePublicRoom, sanitizeTransferredRoom, buildTakeoverOkMessage, qrMatrix, joinUrlFor, parseSalaParam, MAX_NAME_LEN, MAX_TITLE_LEN, MAX_WAVE_POINTS, MAX_QUEUE };
 
 /* ---------- estado ---------- */
 let mode = null;              // 'stage' | 'client'
@@ -841,6 +1064,39 @@ function stageToast(text) {
     toastTimer = setTimeout(() => { el.innerHTML = ''; }, 450);
   }, 5000);
 }
+/* QR da sala junto do código: celular lê e cai na entrada com a sala
+   preenchida. Só o código vai na URL — PIN nunca. Geração local. */
+let lastQrCode = null;
+function qrBaseUrl() {
+  const loc = window.location;
+  if ((loc.protocol === 'http:' || loc.protocol === 'https:') &&
+      loc.hostname !== 'localhost' && loc.hostname !== '127.0.0.1')
+    return loc.origin + loc.pathname;
+  return 'https://samukax7.github.io/karaoke-palco-e-sala/';
+}
+function drawQr(canvas, text) {
+  const qr = qrMatrix(text);
+  if (!canvas || !qr) return false;
+  const quiet = 4, total = qr.size + quiet * 2;
+  const scale = Math.max(1, Math.floor(canvas.width / total));
+  const drawn = total * scale, off = Math.floor((canvas.width - drawn) / 2);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = '#000000';
+  for (let y = 0; y < qr.size; y++) for (let x = 0; x < qr.size; x++)
+    if (qr.modules[y][x]) ctx.fillRect(off + (x + quiet) * scale, off + (y + quiet) * scale, scale, scale);
+  return true;
+}
+function renderStageQr(code) {
+  if (!code || code === lastQrCode) return;
+  lastQrCode = code;
+  const url = joinUrlFor(qrBaseUrl(), code);
+  drawQr($('stage-qr'), url);
+  drawQr($('stage-qr-big'), url);
+  const big = $('qr-overlay-code'); if (big) big.textContent = code;
+  const box = $('btn-qr');
+  if (box) box.title = 'Aponta a câmera do celular pra entrar na sala ' + code + ' — toca pra ampliar';
+}
 function show(id) { for (const s of ['home','stage','client']) $(s).classList.toggle('hidden', s !== id); document.body.classList.toggle('stage-mode', id === 'stage'); if (id === 'home') renderResume(); }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
@@ -853,6 +1109,7 @@ function render() {
   const count = `${room.people.length}/${MAX_PEOPLE} na sala`;
   if (mode === 'stage') {
     $('stage-code').textContent = room.code;
+    renderStageQr(room.code);
     $('stage-pin').textContent = pinShown && pin ? pin : '••••';
     $('stage-count').textContent = count;
     $('queue-count').textContent = room.queue.length;
@@ -1569,6 +1826,21 @@ if (typeof document !== 'undefined') {
   $('btn-drawer-close').onclick = () => setDrawer(false);
   applyLiteMode();
   for (const id of ['btn-lite-home', 'btn-lite-stage']) { const b = $(id); if (b) b.onclick = toggleLiteMode; }
+  const qrOverlay = $('qr-overlay');
+  if ($('btn-qr') && qrOverlay) {
+    $('btn-qr').onclick = () => qrOverlay.classList.remove('hidden');
+    qrOverlay.onclick = () => qrOverlay.classList.add('hidden');
+  }
   renderResume();
+  const salaParam = parseSalaParam(window.location.search);
+  if (salaParam) {
+    $('in-code').value = salaParam;
+    msg('home-msg', '📷 Sala <b>' + esc(salaParam) + '</b> pelo QR — põe teu nome e toca em Entrar!', true, { persistent: true });
+    const nameInput = $('in-name');
+    const joinCard = nameInput && nameInput.closest('.card');
+    if (joinCard) joinCard.scrollIntoView({ block: 'center' });
+    if (nameInput && !nameInput.value) nameInput.focus({ preventScroll: true });
+    else if ($('btn-join')) $('btn-join').focus({ preventScroll: true });
+  }
   drawScope(null);
 }
